@@ -7,6 +7,7 @@ Zero DLL injection, zero guessed static hex offsets, zero modal popup interrupti
 
 from __future__ import annotations
 
+from collections import deque
 import ctypes
 from dataclasses import dataclass, field
 import json
@@ -20,7 +21,7 @@ import threading
 import time
 import unittest
 import zipfile
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Set, Tuple
 
 try:
     import tkinter as tk
@@ -33,16 +34,45 @@ except ImportError:
     HAS_TK = False
 
 
+try:
+    import winsound  # type: ignore[import-not-found]
+    HAS_WINSOUND = True
+except ImportError:
+    winsound = None  # type: ignore[assignment]
+    HAS_WINSOUND = False
+
+
 TARGET_PROCESS_DEFAULT = "Mafia II Definitive Edition.exe"
+STEAM_RUN_URI = "steam://rungameid/1030830"
 MAX_UNDO_HISTORY = 40
 BULK_CHUNK_BYTES = 65_536
-ALLOWED_HOTKEYS = ("None", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8")
+ALLOWED_HOTKEYS = (
+    "None",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8",
+    "Num0", "Num1", "Num2", "Num3", "Num4", "Num5", "Num6", "Num7", "Num8", "Num9",
+)
 
 PRESET_HINTS: Dict[str, str] = {
-    "money": "Enter your exact dollars & cents (like 142.50) and click First Scan.",
+    "money": "Enter your exact dollars & cents (like 142.50) and click First Scan. (Tip: open the Map in-game to refresh HUD cash.)",
     "ammo": "Enter your current magazine rounds (like 7) and click First Scan.",
     "health": "Click Start Health Scan, take damage once in-game, then click Took Damage.",
 }
+
+
+def play_trainer_beep(activated: bool, enabled: bool) -> None:
+    """Non-blocking two-tone WeMod-style audio cue on Windows so full-screen players hear hotkey toggles."""
+    if not enabled or not HAS_WINSOUND or winsound is None:
+        return
+
+    def _beep_worker() -> None:
+        try:
+            tones = ((740, 50), (988, 60)) if activated else ((520, 50), (392, 60))
+            for freq, dur in tones:
+                winsound.Beep(freq, dur)
+        except RuntimeError:
+            pass
+
+    threading.Thread(target=_beep_worker, daemon=True).start()
 
 
 def safe_file_name(raw: str, fallback: str = "mafia2_cheats.json") -> str:
@@ -112,6 +142,8 @@ def is_safe_before_freeze_write(kind: str, live_val: Optional[float]) -> bool:
 
 def compile_optional_trainer_lua(god_mode: bool, unlimited_ammo: bool, money_dollars: float) -> str:
     cents = max(0, int(round(money_dollars * 100.0)))
+    god_lit = "true" if god_mode else "false"
+    ammo_lit = "true" if unlimited_ammo else "false"
     lines = [
         "-- Mafia II: Definitive Edition — Optional Plain-Text Lua Script",
         "local Trainer = {}",
@@ -119,11 +151,12 @@ def compile_optional_trainer_lua(god_mode: bool, unlimited_ammo: bool, money_dol
         "  if game == nil or game.game == nil then return false end",
         "  local player = game.game:GetActivePlayer()",
         "  if player == nil then return false end",
-        f"  player:SetDemigod({'true' if god_mode else 'false'})",
-        f"  player:InventorySetUnlimitedAmmo({'true' if unlimited_ammo else 'false'})",
+        f"  if player.SetDemigod then player:SetDemigod({god_lit}) end",
+        f"  if player.SetImmortal then player:SetImmortal({god_lit}) end",
+        f"  if player.InventorySetUnlimitedAmmo then player:InventorySetUnlimitedAmmo({ammo_lit}) end",
     ]
     if cents > 0:
-        lines.append(f"  player:InventoryAddMoney({cents})")
+        lines.append(f"  if player.InventoryAddMoney then player:InventoryAddMoney({cents}) end")
     lines.extend([
         "  return true",
         "end",
@@ -131,8 +164,9 @@ def compile_optional_trainer_lua(god_mode: bool, unlimited_ammo: bool, money_dol
         "  if game == nil or game.game == nil then return false end",
         "  local player = game.game:GetActivePlayer()",
         "  if player == nil then return false end",
-        "  player:SetDemigod(false)",
-        "  player:InventorySetUnlimitedAmmo(false)",
+        "  if player.SetDemigod then player:SetDemigod(false) end",
+        "  if player.SetImmortal then player:SetImmortal(false) end",
+        "  if player.InventorySetUnlimitedAmmo then player:InventorySetUnlimitedAmmo(false) end",
         "  return true",
         "end",
         "Trainer.Apply()",
@@ -153,8 +187,14 @@ class MemoryBackendBase:
     def attach(self, process_filter: str = TARGET_PROCESS_DEFAULT) -> Tuple[bool, str]:
         return False, "Waiting for Mafia II"
 
+    def is_alive(self) -> bool:
+        return False
+
     def detach(self) -> None:
         pass
+
+    def poll_pressed_hotkeys(self) -> Set[str]:
+        return set()
 
     def regions(self) -> List[Tuple[int, int]]:
         return []
@@ -167,7 +207,7 @@ class MemoryBackendBase:
 
 
 class PracticeMemoryBackend(MemoryBackendBase):
-    """Deterministic in-memory practice target used when Mafia II is not currently running."""
+    """Deterministic in-memory practice target used when --practice or --self-test is run."""
 
     def __init__(self) -> None:
         self.base_addr = 0x000001F4A8200000
@@ -176,6 +216,7 @@ class PracticeMemoryBackend(MemoryBackendBase):
         self.ammo_off = 0x908
         self.health_off = 0x914
         self.attached = True
+        self.simulated_keys_down: Set[str] = set()
         self._seed()
 
     def _seed(self) -> None:
@@ -194,8 +235,20 @@ class PracticeMemoryBackend(MemoryBackendBase):
         return [(10308, TARGET_PROCESS_DEFAULT)]
 
     def attach(self, process_filter: str = TARGET_PROCESS_DEFAULT) -> Tuple[bool, str]:
-        self.attached = TARGET_PROCESS_DEFAULT.lower() in process_filter.lower() or "mafia" in process_filter.lower()
+        lower = process_filter.lower()
+        self.attached = "launcher.exe" not in lower and (
+            TARGET_PROCESS_DEFAULT.lower() in lower or "mafia" in lower
+        )
         return self.attached, ("Attached to Mafia II (Practice)" if self.attached else "Waiting for Mafia II")
+
+    def is_alive(self) -> bool:
+        return self.attached
+
+    def detach(self) -> None:
+        self.attached = False
+
+    def poll_pressed_hotkeys(self) -> Set[str]:
+        return set(self.simulated_keys_down)
 
     def regions(self) -> List[Tuple[int, int]]:
         return [(self.base_addr, len(self.buf))] if self.attached else []
@@ -242,22 +295,61 @@ class PracticeMemoryBackend(MemoryBackendBase):
 
 
 class WindowsKernel32Backend(MemoryBackendBase):
-    """Native 64-bit Windows process backend using standard-library ctypes + kernel32."""
+    """
+    Native 64-bit Windows process backend using standard-library ctypes + kernel32/user32/advapi32.
+    Follows standard GitHub Pymem/PyMemoryEditor discipline:
+    - Explicit 64-bit argtypes & restype on every Win32 call (prevents 32-bit c_int pointer/HANDLE truncation)
+    - SeDebugPrivilege token elevation when running as Administrator
+    - GetExitCodeProcess == STILL_ACTIVE (259) liveness monitoring
+    - user32.GetAsyncKeyState global hotkey polling so F1-F8 & F12 work inside Mafia II without Alt-Tabbing
+    - MEM_COMMIT + (MEM_PRIVATE | MEM_IMAGE) + writable page masks, skipping Launcher.exe and MEM_MAPPED GPU pages
+    """
 
-    PROCESS_ACCESS = 0x0010 | 0x0020 | 0x0008 | 0x0400
+    PROCESS_ACCESS = 0x0010 | 0x0020 | 0x0008 | 0x0400  # VM_READ | VM_WRITE | VM_OPERATION | QUERY_INFORMATION
     TH32CS_SNAPPROCESS = 0x00000002
+    STILL_ACTIVE = 259
     MEM_COMMIT = 0x1000
-    PAGE_READWRITE = 0x04
-    PAGE_GUARD = 0x100
+    MEM_PRIVATE = 0x20000
+    MEM_IMAGE = 0x1000000
     PAGE_NOACCESS = 0x01
+    PAGE_READWRITE = 0x04
+    PAGE_WRITECOPY = 0x08
+    PAGE_EXECUTE_READWRITE = 0x40
+    PAGE_EXECUTE_WRITECOPY = 0x80
+    PAGE_GUARD = 0x100
+    WRITABLE_PROTECT_MASK = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+
+    VK_MAP: Dict[str, int] = {
+        "F1": 0x70,
+        "F2": 0x71,
+        "F3": 0x72,
+        "F4": 0x73,
+        "F5": 0x74,
+        "F6": 0x75,
+        "F7": 0x76,
+        "F8": 0x77,
+        "Num0": 0x60,
+        "Num1": 0x61,
+        "Num2": 0x62,
+        "Num3": 0x63,
+        "Num4": 0x64,
+        "Num5": 0x65,
+        "Num6": 0x66,
+        "Num7": 0x67,
+        "Num8": 0x68,
+        "Num9": 0x69,
+        "F12": 0x7B,
+        "END": 0x23,
+    }
 
     def __init__(self) -> None:
+        from ctypes import wintypes
+
         self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        self.u32 = ctypes.WinDLL("user32", use_last_error=True)    # type: ignore[attr-defined]
+        self.adv32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
         self.handle: Optional[int] = None
         self.pid: int = 0
-
-    def list_processes(self) -> List[Tuple[int, str]]:
-        from ctypes import wintypes
 
         class PROCESSENTRY32W(ctypes.Structure):
             _fields_ = [
@@ -273,50 +365,6 @@ class WindowsKernel32Backend(MemoryBackendBase):
                 ("szExeFile", wintypes.WCHAR * 260),
             ]
 
-        snap = self.k32.CreateToolhelp32Snapshot(self.TH32CS_SNAPPROCESS, 0)
-        if snap in (-1, 0, None):
-            return []
-        results: List[Tuple[int, str]] = []
-        try:
-            entry = PROCESSENTRY32W()
-            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            if self.k32.Process32FirstW(snap, ctypes.byref(entry)):
-                while True:
-                    results.append((int(entry.th32ProcessID), str(entry.szExeFile)))
-                    if not self.k32.Process32NextW(snap, ctypes.byref(entry)):
-                        break
-        finally:
-            self.k32.CloseHandle(snap)
-        return results
-
-    def attach(self, process_filter: str = TARGET_PROCESS_DEFAULT) -> Tuple[bool, str]:
-        self.detach()
-        needle = process_filter.lower()
-        matched = next(
-            ((pid, name) for pid, name in self.list_processes() if needle in name.lower()),
-            None,
-        )
-        if matched is None:
-            return False, "Waiting for Mafia II"
-        pid, _ = matched
-        handle = self.k32.OpenProcess(self.PROCESS_ACCESS, False, pid)
-        if not handle:
-            return False, "Run Launch_Trainer_Windows.bat as Administrator"
-        self.handle = int(handle)
-        self.pid = pid
-        return True, "Attached to Mafia II"
-
-    def detach(self) -> None:
-        if self.handle:
-            self.k32.CloseHandle(ctypes.c_void_p(self.handle))
-            self.handle = None
-            self.pid = 0
-
-    def regions(self) -> List[Tuple[int, int]]:
-        if not self.handle:
-            return []
-        from ctypes import wintypes
-
         class MEMORY_BASIC_INFORMATION64(ctypes.Structure):
             _fields_ = [
                 ("BaseAddress", ctypes.c_ulonglong),
@@ -330,23 +378,213 @@ class WindowsKernel32Backend(MemoryBackendBase):
                 ("__alignment2", wintypes.DWORD),
             ]
 
+        self._PROCESSENTRY32W = PROCESSENTRY32W
+        self._MEMORY_BASIC_INFORMATION64 = MEMORY_BASIC_INFORMATION64
+        self._configure_win32_signatures()
+        self._enable_se_debug_privilege()
+
+    def _configure_win32_signatures(self) -> None:
+        from ctypes import wintypes
+
+        self.k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        self.k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+
+        self.k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(self._PROCESSENTRY32W)]
+        self.k32.Process32FirstW.restype = wintypes.BOOL
+
+        self.k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(self._PROCESSENTRY32W)]
+        self.k32.Process32NextW.restype = wintypes.BOOL
+
+        self.k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self.k32.OpenProcess.restype = wintypes.HANDLE
+
+        self.k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.k32.CloseHandle.restype = wintypes.BOOL
+
+        self.k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        self.k32.GetExitCodeProcess.restype = wintypes.BOOL
+
+        self.k32.GetCurrentProcess.argtypes = []
+        self.k32.GetCurrentProcess.restype = wintypes.HANDLE
+
+        self.k32.VirtualQueryEx.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            ctypes.POINTER(self._MEMORY_BASIC_INFORMATION64),
+            ctypes.c_size_t,
+        ]
+        self.k32.VirtualQueryEx.restype = ctypes.c_size_t
+
+        self.k32.ReadProcessMemory.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        self.k32.ReadProcessMemory.restype = wintypes.BOOL
+
+        self.k32.WriteProcessMemory.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        self.k32.WriteProcessMemory.restype = wintypes.BOOL
+
+        self.u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        self.u32.GetAsyncKeyState.restype = wintypes.SHORT
+
+    def _enable_se_debug_privilege(self) -> bool:
+        """Best-effort SeDebugPrivilege enablement (standard Pymem discipline)."""
+        from ctypes import wintypes
+
+        TOKEN_ADJUST_PRIVILEGES = 0x0020
+        TOKEN_QUERY = 0x0008
+        SE_PRIVILEGE_ENABLED = 0x00000002
+
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class LUID_AND_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+        class TOKEN_PRIVILEGES(ctypes.Structure):
+            _fields_ = [("PrivilegeCount", wintypes.DWORD), ("Privileges", LUID_AND_ATTRIBUTES * 1)]
+
+        try:
+            self.adv32.OpenProcessToken.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.HANDLE),
+            ]
+            self.adv32.OpenProcessToken.restype = wintypes.BOOL
+            self.adv32.LookupPrivilegeValueW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                ctypes.POINTER(LUID),
+            ]
+            self.adv32.LookupPrivilegeValueW.restype = wintypes.BOOL
+            self.adv32.AdjustTokenPrivileges.argtypes = [
+                wintypes.HANDLE,
+                wintypes.BOOL,
+                ctypes.POINTER(TOKEN_PRIVILEGES),
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            self.adv32.AdjustTokenPrivileges.restype = wintypes.BOOL
+
+            h_token = wintypes.HANDLE()
+            if not self.adv32.OpenProcessToken(
+                self.k32.GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                ctypes.byref(h_token),
+            ):
+                return False
+            try:
+                luid = LUID()
+                if not self.adv32.LookupPrivilegeValueW(None, "SeDebugPrivilege", ctypes.byref(luid)):
+                    return False
+                tp = TOKEN_PRIVILEGES()
+                tp.PrivilegeCount = 1
+                tp.Privileges[0].Luid = luid
+                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
+                return bool(
+                    self.adv32.AdjustTokenPrivileges(h_token, False, ctypes.byref(tp), 0, None, None)
+                )
+            finally:
+                self.k32.CloseHandle(h_token)
+        except OSError:
+            return False
+
+    def list_processes(self) -> List[Tuple[int, str]]:
+        invalid_handle = ctypes.c_void_p(-1).value
+        snap = self.k32.CreateToolhelp32Snapshot(self.TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == invalid_handle:
+            return []
+        results: List[Tuple[int, str]] = []
+        try:
+            entry = self._PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(self._PROCESSENTRY32W)
+            if self.k32.Process32FirstW(snap, ctypes.byref(entry)):
+                while True:
+                    results.append((int(entry.th32ProcessID), str(entry.szExeFile)))
+                    if not self.k32.Process32NextW(snap, ctypes.byref(entry)):
+                        break
+        finally:
+            self.k32.CloseHandle(snap)
+        return results
+
+    def attach(self, process_filter: str = TARGET_PROCESS_DEFAULT) -> Tuple[bool, str]:
+        self.detach()
+        if ctypes.sizeof(ctypes.c_void_p) != 8:
+            return False, "Install 64-bit Python 3 (32-bit Python cannot scan 64-bit Mafia II)"
+        needle = process_filter.lower()
+        matched = next(
+            (
+                (pid, name)
+                for pid, name in self.list_processes()
+                if "launcher.exe" not in name.lower() and needle in name.lower()
+            ),
+            None,
+        )
+        if matched is None:
+            return False, "Waiting for Mafia II"
+        pid, _ = matched
+        handle = self.k32.OpenProcess(self.PROCESS_ACCESS, False, pid)
+        if not handle:
+            return False, "Run Launch_Trainer_Windows.bat as Administrator"
+        self.handle = int(handle)
+        self.pid = pid
+        return True, "Attached to Mafia II"
+
+    def is_alive(self) -> bool:
+        if not self.handle:
+            return False
+        from ctypes import wintypes
+
+        code = wintypes.DWORD(0)
+        ok = self.k32.GetExitCodeProcess(ctypes.c_void_p(self.handle), ctypes.byref(code))
+        return bool(ok and int(code.value) == self.STILL_ACTIVE)
+
+    def detach(self) -> None:
+        if self.handle:
+            self.k32.CloseHandle(ctypes.c_void_p(self.handle))
+            self.handle = None
+            self.pid = 0
+
+    def poll_pressed_hotkeys(self) -> Set[str]:
+        down: Set[str] = set()
+        for name, vk in self.VK_MAP.items():
+            state = int(self.u32.GetAsyncKeyState(vk))
+            if (state & 0x8000) != 0:
+                down.add(name)
+        return down
+
+    def regions(self) -> List[Tuple[int, int]]:
+        if not self.handle:
+            return []
         out: List[Tuple[int, int]] = []
         cursor = 0
         max_addr = 0x00007FFFFFFEFFFF
-        mbi = MEMORY_BASIC_INFORMATION64()
+        mbi = self._MEMORY_BASIC_INFORMATION64()
+        mbi_size = ctypes.sizeof(mbi)
         while cursor < max_addr:
             res = self.k32.VirtualQueryEx(
                 ctypes.c_void_p(self.handle),
                 ctypes.c_void_p(cursor),
                 ctypes.byref(mbi),
-                ctypes.sizeof(mbi),
+                mbi_size,
             )
             if not res or mbi.RegionSize == 0:
                 break
             is_commit = mbi.State == self.MEM_COMMIT
             is_guard = (mbi.Protect & (self.PAGE_GUARD | self.PAGE_NOACCESS)) != 0
-            is_rw = (mbi.Protect & self.PAGE_READWRITE) != 0
-            if is_commit and not is_guard and is_rw:
+            is_rw = (mbi.Protect & self.WRITABLE_PROTECT_MASK) != 0
+            is_scannable_type = mbi.Type in (self.MEM_PRIVATE, self.MEM_IMAGE)
+            if is_commit and not is_guard and is_rw and is_scannable_type:
                 out.append((int(mbi.BaseAddress), int(mbi.RegionSize)))
             next_cursor = int(mbi.BaseAddress) + int(mbi.RegionSize)
             if next_cursor <= cursor:
@@ -355,15 +593,15 @@ class WindowsKernel32Backend(MemoryBackendBase):
         return out
 
     def read_chunk(self, address: int, size: int) -> Optional[bytes]:
-        if not self.handle:
+        if not self.handle or size <= 0:
             return None
-        buf = (ctypes.c_char * size)()
+        buf = ctypes.create_string_buffer(size)
         read_bytes = ctypes.c_size_t(0)
         ok = self.k32.ReadProcessMemory(
             ctypes.c_void_p(self.handle),
             ctypes.c_void_p(address),
             buf,
-            size,
+            ctypes.c_size_t(size),
             ctypes.byref(read_bytes),
         )
         if not ok or read_bytes.value == 0:
@@ -371,17 +609,127 @@ class WindowsKernel32Backend(MemoryBackendBase):
         return buf.raw[:read_bytes.value]
 
     def write_chunk(self, address: int, payload: bytes) -> bool:
-        if not self.handle:
+        if not self.handle or not payload:
             return False
+        buf = ctypes.create_string_buffer(payload, len(payload))
         written = ctypes.c_size_t(0)
         ok = self.k32.WriteProcessMemory(
             ctypes.c_void_p(self.handle),
             ctypes.c_void_p(address),
-            payload,
-            len(payload),
+            buf,
+            ctypes.c_size_t(len(payload)),
             ctypes.byref(written),
         )
         return bool(ok and written.value == len(payload))
+
+
+class LinuxProcMemBackend(MemoryBackendBase):
+    """Native 64-bit Linux / Steam Deck (Proton/Wine) process backend via /proc/<pid>."""
+
+    def __init__(self) -> None:
+        self.pid: int = 0
+
+    def list_processes(self) -> List[Tuple[int, str]]:
+        out: List[Tuple[int, str]] = []
+        if not os.path.isdir("/proc"):
+            return out
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    raw_cmd = f.read(4096).replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+                if not raw_cmd:
+                    with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore") as f:
+                        raw_cmd = f.read().strip()
+                if raw_cmd:
+                    out.append((pid, raw_cmd))
+            except OSError:
+                continue
+        return out
+
+    def attach(self, process_filter: str = TARGET_PROCESS_DEFAULT) -> Tuple[bool, str]:
+        self.detach()
+        needle = process_filter.lower()
+        matched = next(
+            (
+                (pid, cmd)
+                for pid, cmd in self.list_processes()
+                if "launcher.exe" not in cmd.lower() and needle in cmd.lower()
+            ),
+            None,
+        )
+        if matched is None:
+            return False, "Waiting for Mafia II"
+        pid, _ = matched
+        if not os.access(f"/proc/{pid}/mem", os.R_OK | os.W_OK):
+            return False, "Run with ptrace/mem permission to attach to Proton process"
+        self.pid = pid
+        return True, "Attached to Mafia II"
+
+    def is_alive(self) -> bool:
+        if self.pid <= 0 or not os.path.isdir(f"/proc/{self.pid}"):
+            return False
+        try:
+            os.kill(self.pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def detach(self) -> None:
+        self.pid = 0
+
+    def regions(self) -> List[Tuple[int, int]]:
+        if not self.pid:
+            return []
+        out: List[Tuple[int, int]] = []
+        try:
+            with open(f"/proc/{self.pid}/maps", "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) < 2 or "rw-p" not in parts[1]:
+                        continue
+                    bounds = parts[0].split("-")
+                    if len(bounds) != 2:
+                        continue
+                    start = int(bounds[0], 16)
+                    end = int(bounds[1], 16)
+                    if end > start:
+                        out.append((start, end - start))
+        except OSError:
+            return []
+        return out
+
+    def read_chunk(self, address: int, size: int) -> Optional[bytes]:
+        if not self.pid:
+            return None
+        try:
+            with open(f"/proc/{self.pid}/mem", "rb", buffering=0) as f:
+                f.seek(address)
+                return f.read(size)
+        except OSError:
+            return None
+
+    def write_chunk(self, address: int, payload: bytes) -> bool:
+        if not self.pid:
+            return False
+        try:
+            with open(f"/proc/{self.pid}/mem", "r+b", buffering=0) as f:
+                f.seek(address)
+                written = f.write(payload)
+                return written == len(payload)
+        except OSError:
+            return False
+
+
+def create_default_os_backend() -> MemoryBackendBase:
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        return WindowsKernel32Backend()
+    if sys_name == "Linux":
+        return LinuxProcMemBackend()
+    return MemoryBackendBase()
 
 
 # ===========================================================================
@@ -414,6 +762,7 @@ class AdvancedSettings:
     aligned_4byte: bool = True
     manual_data_type: str = "auto"  # "auto" | "money_cents" | "int32" | "float"
     pin_on_top: bool = False
+    sound_fx: bool = True
 
 
 @dataclass
@@ -429,9 +778,7 @@ class TrainerController:
         on_status: Optional[Callable[[str], None]] = None,
         data_dir: Optional[str] = None,
     ) -> None:
-        self.backend: MemoryBackendBase = backend or (
-            WindowsKernel32Backend() if platform.system() == "Windows" else PracticeMemoryBackend()
-        )
+        self.backend: MemoryBackendBase = backend or create_default_os_backend()
         self.on_status = on_status
         self.root_dir = data_dir or os.path.dirname(os.path.abspath(__file__))
         self.profile_path = os.path.join(self.root_dir, "data", "mafia2_cheats.json")
@@ -449,6 +796,9 @@ class TrainerController:
         self._redo_stack: List[str] = []
         self._stop_event = threading.Event()
         self._freeze_thread: Optional[threading.Thread] = None
+        self._held_hotkeys: Set[str] = set()
+        self._last_reprobe_ts: float = 0.0
+        self.target_process_name: str = TARGET_PROCESS_DEFAULT
         self.last_status = "Ready"
 
         self.refresh_process()
@@ -473,6 +823,7 @@ class TrainerController:
             aligned_4byte=bool(adv.get("aligned_4byte", True)),
             manual_data_type=str(adv.get("manual_data_type", "auto")),
             pin_on_top=bool(adv.get("pin_on_top", False)),
+            sound_fx=bool(adv.get("sound_fx", True)),
         )
 
     def _push_undo(self) -> None:
@@ -501,16 +852,46 @@ class TrainerController:
         self._emit("Redid change")
         return True
 
-    def refresh_process(self, process_name: str = TARGET_PROCESS_DEFAULT) -> bool:
-        ok, label = self.backend.attach(process_name)
-        if not ok and isinstance(self.backend, WindowsKernel32Backend):
-            # Keep waiting cleanly until Mafia II launches
-            self.attached = False
-            self.process_label = label
-            return False
+    def refresh_process(self, process_name: Optional[str] = None) -> bool:
+        if process_name:
+            self.target_process_name = process_name
+        ok, label = self.backend.attach(self.target_process_name)
         self.attached = ok
         self.process_label = label
+        self._last_reprobe_ts = time.monotonic()
         return ok
+
+    def poll_lifecycle_once(self, reprobe_interval_sec: float = 2.0) -> bool:
+        """
+        Detects if an attached game closed (auto-unfreezes cheats & closes handle)
+        or if a waiting trainer sees Mafia II launch (auto-attaches cleanly).
+        """
+        if self.attached:
+            if not self.backend.is_alive():
+                for row in self.cheats:
+                    row.frozen = False
+                self.backend.detach()
+                self.attached = False
+                self.process_label = "Waiting for Mafia II"
+                self._emit("Mafia II closed — paused cheats and waiting for relaunch")
+            return self.attached
+
+        now = time.monotonic()
+        if now - self._last_reprobe_ts >= reprobe_interval_sec:
+            if self.refresh_process():
+                self._emit("Attached to Mafia II")
+        return self.attached
+
+    def poll_global_hotkeys_once(self) -> List[str]:
+        """Rising-edge global hotkey polling (GetAsyncKeyState on Windows) so F1-F8/F12 fire once per press in-game."""
+        currently_down = self.backend.poll_pressed_hotkeys()
+        newly_pressed = sorted(currently_down - self._held_hotkeys)
+        self._held_hotkeys = currently_down
+        fired: List[str] = []
+        for key_name in newly_pressed:
+            if self.trigger_hotkey(key_name):
+                fired.append(key_name)
+        return fired
 
     def effective_data_type(self) -> str:
         if self.advanced.manual_data_type != "auto":
@@ -559,12 +940,18 @@ class TrainerController:
         step = 4 if self.advanced.aligned_4byte else 1
         hits: List[ScanHit] = []
 
+        exact_int_needle: Optional[bytes] = None
+        exact_int_val: float = 0.0
         if self.active_preset == "health" and not query_text.strip() and dtype == "float":
             low, high = 50.0, 1000.0
         else:
             target = parse_value_input(query_text, dtype)
             tol = self.advanced.float_tolerance if dtype == "float" else 0.0
             low, high = target - tol, target + tol
+            if dtype != "float":
+                exact_iv = int(round(target))
+                exact_int_needle = struct.pack("<i", exact_iv)
+                exact_int_val = float(exact_iv)
 
         for base, region_len in self.backend.regions():
             offset = 0
@@ -572,19 +959,27 @@ class TrainerController:
                 to_read = min(BULK_CHUNK_BYTES, region_len - offset)
                 chunk = self.backend.read_chunk(base + offset, to_read)
                 if chunk and len(chunk) >= 4:
-                    limit = len(chunk) - 4
-                    idx = 0
-                    while idx <= limit:
-                        if dtype == "float":
+                    if exact_int_needle is not None:
+                        # C-speed bytes.find (> 3 GB/s) for exact Int32 & Money-cents scans
+                        pos = chunk.find(exact_int_needle, 0)
+                        while pos != -1:
+                            if step == 1 or ((offset + pos) % 4 == 0):
+                                hits.append(ScanHit(base + offset + pos, exact_int_val, dtype))
+                            pos = chunk.find(exact_int_needle, pos + 1)
+                    else:
+                        limit = len(chunk) - 4
+                        idx = 0
+                        while idx <= limit:
                             v = float(struct.unpack_from("<f", chunk, idx)[0])
                             if math.isfinite(v) and low <= v <= high:
                                 hits.append(ScanHit(base + offset + idx, v, dtype))
-                        else:
-                            iv = float(struct.unpack_from("<i", chunk, idx)[0])
-                            if low <= iv <= high:
-                                hits.append(ScanHit(base + offset + idx, iv, dtype))
-                        idx += step
-                offset += to_read
+                            idx += step
+
+                # Overlap 3 bytes on unaligned scans so 4-byte values straddling a 64KB chunk boundary aren't missed
+                if step == 1 and (offset + to_read < region_len) and to_read > 3:
+                    offset += to_read - 3
+                else:
+                    offset += to_read
 
         self.scan_hits = hits
         self._emit(f"Found {len(hits)} matching address{'es' if len(hits) != 1 else ''}")
@@ -693,6 +1088,29 @@ class TrainerController:
         self._emit(f"Set {row.name} to {row.set_value_text}")
         return True
 
+    def bump_cheat_value(self, cheat_id: str) -> bool:
+        """WeMod-style 1-click quick step boost (+$1,000 money, +30 ammo, +100 health/custom)."""
+        row = next((c for c in self.cheats if c.cheat_id == cheat_id), None)
+        if not row:
+            return False
+        live = self.read_typed(row.address, row.data_type)
+        if live is None or not is_safe_before_freeze_write(row.kind, live):
+            row.frozen = False
+            row.needs_rescan = True
+            self._emit("Loading screen detected — re-scan this cheat first")
+            return False
+        if row.data_type == "money_cents":
+            next_text = f"{min(20_000_000.0, (live / 100.0) + 1000.0):.2f}"
+        elif row.data_type == "int32":
+            step = 30 if row.kind == "ammo" else 100
+            next_text = f"{min(99_999, int(round(live)) + step)}"
+        else:
+            next_text = f"{min(99_999.0, live + 100.0):.1f}"
+        ok = self.set_cheat_value(cheat_id, next_text)
+        if ok:
+            play_trainer_beep(True, self.advanced.sound_fx)
+        return ok
+
     def toggle_freeze(self, cheat_id: str) -> bool:
         row = next((c for c in self.cheats if c.cheat_id == cheat_id), None)
         if not row:
@@ -708,6 +1126,7 @@ class TrainerController:
         row.frozen = not row.frozen
         if row.frozen:
             row.needs_rescan = False
+        play_trainer_beep(row.frozen, self.advanced.sound_fx)
         self._emit(f"{row.name}: {'Freeze ON' if row.frozen else 'Freeze OFF'}")
         return row.frozen
 
@@ -723,7 +1142,7 @@ class TrainerController:
                 if other.cheat_id != cheat_id and other.hotkey == hotkey:
                     other.hotkey = "None"
         row.hotkey = hotkey
-        self._emit(f"{row.name} hotkey set to {hotkey}")
+        self._emit("Cleared hotkey" if hotkey == "None" else f"{row.name} hotkey set to {hotkey}")
         return True
 
     def trigger_hotkey(self, key_name: str) -> bool:
@@ -751,8 +1170,26 @@ class TrainerController:
             self._push_undo()
             for row in frozen_rows:
                 row.frozen = False
+        play_trainer_beep(False, self.advanced.sound_fx)
         self._emit("Unfroze all active cheats (F12)")
         return len(frozen_rows)
+
+    def launch_via_steam(self) -> bool:
+        """Opens steam://rungameid/1030830 using standard OS URI launcher."""
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(STEAM_RUN_URI)  # type: ignore[attr-defined]
+            elif platform.system() == "Darwin":
+                import subprocess
+                subprocess.Popen(["open", STEAM_RUN_URI])
+            else:
+                import subprocess
+                subprocess.Popen(["xdg-open", STEAM_RUN_URI])
+            self._emit("Launching Mafia II via Steam — wait for Main Menu before freezing")
+            return True
+        except OSError:
+            self._emit("Could not open Steam URI — launch Mafia II from Steam directly")
+            return False
 
     def run_freeze_tick_once(self) -> List[str]:
         """Single 50ms freeze pass with pre-write loading-screen crash guard."""
@@ -778,7 +1215,10 @@ class TrainerController:
 
         def _worker() -> None:
             while not self._stop_event.is_set():
-                self.run_freeze_tick_once()
+                self.poll_lifecycle_once()
+                self.poll_global_hotkeys_once()
+                if self.attached:
+                    self.run_freeze_tick_once()
                 time.sleep(0.05)
 
         self._freeze_thread = threading.Thread(target=_worker, daemon=True)
@@ -898,7 +1338,8 @@ class SimpleMafia2TrainerWindow:
         if not HAS_TK:
             raise RuntimeError("Tkinter GUI is not available in this headless environment.")
         self.ctrl = controller
-        self.ctrl.on_status = self._show_status
+        self._status_queue: Deque[str] = deque(maxlen=16)
+        self.ctrl.on_status = self._enqueue_status
 
         self.root = tk.Tk()
         self.root.title("Mafia II: Definitive Edition — Trainer")
@@ -907,12 +1348,17 @@ class SimpleMafia2TrainerWindow:
 
         self.selected_cheat_id: Optional[str] = None
         self._status_after_id: Optional[str] = None
+        self._rendered_signature: Tuple[Tuple[str, bool, str], ...] = ()
+        self._live_labels: Dict[str, "tk.Label"] = {}
 
         self._build_layout()
         self._bind_shortcuts()
         self.ctrl.start_background_freezer()
         self._schedule_live_refresh()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _enqueue_status(self, message: str) -> None:
+        self._status_queue.append(message)
 
     def _build_layout(self) -> None:
         # 1. Slim Top Bar
@@ -935,9 +1381,25 @@ class SimpleMafia2TrainerWindow:
             bg="#171a1f", fg="#d4d4d8", relief=tk.FLAT, padx=8, pady=4,
         ).pack(side=tk.LEFT, padx=(6, 0))
 
-        self.pin_var = tk.BooleanVar(value=False)
+        tk.Button(
+            top, text="Play (Steam)", command=lambda: self.ctrl.launch_via_steam(),
+            bg="#171a1f", fg="#d4d4d8", relief=tk.FLAT, padx=8, pady=4,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
+        tk.Button(
+            top, text="Custom .exe", command=self._on_browse_custom_exe,
+            bg="#171a1f", fg="#a1a1aa", relief=tk.FLAT, padx=8, pady=4,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
+        self.pin_var = tk.BooleanVar(value=self.ctrl.advanced.pin_on_top)
         tk.Checkbutton(
             top, text="Pin on Top", variable=self.pin_var, command=self._on_toggle_pin,
+            bg="#121417", fg="#d4d4d8", selectcolor="#171a1f", activebackground="#121417",
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+
+        self.sound_var = tk.BooleanVar(value=self.ctrl.advanced.sound_fx)
+        tk.Checkbutton(
+            top, text="Sound FX", variable=self.sound_var, command=self._on_toggle_sound,
             bg="#121417", fg="#d4d4d8", selectcolor="#171a1f", activebackground="#121417",
         ).pack(side=tk.RIGHT, padx=(8, 0))
 
@@ -1020,14 +1482,16 @@ class SimpleMafia2TrainerWindow:
         self._render_cheats()
 
     def _bind_shortcuts(self) -> None:
-        self.root.bind("<F12>", lambda _e: (self.ctrl.unfreeze_all_panic(), self._render_cheats()))
-        self.root.bind("<End>", lambda _e: (self.ctrl.unfreeze_all_panic(), self._render_cheats()))
         self.root.bind("<Control-z>", lambda _e: (self.ctrl.undo(), self._render_cheats()))
         self.root.bind("<Control-y>", lambda _e: (self.ctrl.redo(), self._render_cheats()))
         self.root.bind("<Delete>", lambda _e: self._on_delete_selected_cheat())
-        for idx in range(1, 9):
-            key = f"F{idx}"
-            self.root.bind(f"<{key}>", lambda _e, k=key: (self.ctrl.trigger_hotkey(k), self._render_cheats()))
+        # On Windows, user32.GetAsyncKeyState handles F1-F8/F12/END globally (both in-game & focused) without double-firing
+        if not isinstance(self.ctrl.backend, WindowsKernel32Backend):
+            self.root.bind("<F12>", lambda _e: (self.ctrl.unfreeze_all_panic(), self._render_cheats()))
+            self.root.bind("<End>", lambda _e: (self.ctrl.unfreeze_all_panic(), self._render_cheats()))
+            for idx in range(1, 9):
+                key = f"F{idx}"
+                self.root.bind(f"<{key}>", lambda _e, k=key: (self.ctrl.trigger_hotkey(k), self._render_cheats()))
 
     def _show_status(self, message: str) -> None:
         self.status_lbl.configure(text=message)
@@ -1038,6 +1502,26 @@ class SimpleMafia2TrainerWindow:
     def _on_refresh_proc(self) -> None:
         ok = self.ctrl.refresh_process()
         self.proc_lbl.configure(text=f"● {self.ctrl.process_label}" if ok else f"○ {self.ctrl.process_label}")
+
+    def _on_browse_custom_exe(self) -> None:
+        if filedialog is None:
+            return
+        picked = filedialog.askopenfilename(
+            title="Select Mafia II Definitive Edition Executable",
+            filetypes=[("Windows Executable", "*.exe"), ("All Files", "*.*")],
+        )
+        if picked:
+            exe_name = os.path.basename(picked)
+            ok = self.ctrl.refresh_process(exe_name)
+            self.proc_lbl.configure(text=f"● {self.ctrl.process_label}" if ok else f"○ {self.ctrl.process_label}")
+            self._show_status(f"Target process set to {exe_name}")
+
+    def _on_toggle_sound(self) -> None:
+        enabled = bool(self.sound_var.get())
+        self.ctrl.advanced.sound_fx = enabled
+        if enabled:
+            play_trainer_beep(True, True)
+        self._show_status("Cheat audio cues enabled" if enabled else "Cheat audio cues muted")
 
     def _on_toggle_pin(self) -> None:
         pinned = bool(self.pin_var.get())
@@ -1097,13 +1581,21 @@ class SimpleMafia2TrainerWindow:
         self._render_cheats()
 
     def _on_delete_selected_cheat(self) -> None:
+        focused = self.root.focus_get()
+        if isinstance(focused, tk.Entry):
+            return
         if self.selected_cheat_id and self.ctrl.delete_cheat(self.selected_cheat_id):
             self.selected_cheat_id = None
             self._render_cheats()
 
+    def _cheats_signature(self) -> Tuple[Tuple[str, bool, str], ...]:
+        return tuple((r.cheat_id, r.frozen, r.hotkey) for r in self.ctrl.cheats)
+
     def _render_cheats(self) -> None:
         for child in self.cheats_container.winfo_children():
             child.destroy()
+        self._live_labels.clear()
+        self._rendered_signature = self._cheats_signature()
 
         if not self.ctrl.cheats:
             tk.Label(
@@ -1125,20 +1617,29 @@ class SimpleMafia2TrainerWindow:
             name_ent.bind("<Return>", lambda _e, cid=row.cheat_id, ent=name_ent: self.ctrl.rename_cheat(cid, ent.get()))
 
             live_val = self.ctrl.read_typed(row.address, row.data_type)
-            tk.Label(
+            live_lbl = tk.Label(
                 card, text=format_display_value(live_val, row.data_type),
                 width=10, bg="#171a1f", fg="#e4e4e7", font=("Consolas", 10),
-            ).pack(side=tk.LEFT, padx=4)
+            )
+            live_lbl.pack(side=tk.LEFT, padx=4)
+            self._live_labels[row.cheat_id] = live_lbl
 
             val_ent = tk.Entry(card, width=9, bg="#0b0c0e", fg="#f4f4f5", insertbackground="#f4f4f5", relief=tk.FLAT, font=("Consolas", 10))
             val_ent.insert(0, row.set_value_text)
             val_ent.pack(side=tk.LEFT, padx=4)
-            val_ent.bind("<Return>", lambda _e, cid=row.cheat_id, ent=val_ent: (self.ctrl.set_cheat_value(cid, ent.get()), self._render_cheats()))
+            val_ent.bind("<Return>", lambda _e, cid=row.cheat_id, ent=val_ent: (self.ctrl.set_cheat_value(cid, ent.get()), self._update_live_labels_in_place()))
 
             tk.Button(
                 card, text="Set",
-                command=lambda cid=row.cheat_id, ent=val_ent: (self.ctrl.set_cheat_value(cid, ent.get()), self._render_cheats()),
+                command=lambda cid=row.cheat_id, ent=val_ent: (self.ctrl.set_cheat_value(cid, ent.get()), self._update_live_labels_in_place()),
                 bg="#121417", fg="#e4e4e7", relief=tk.FLAT, padx=6,
+            ).pack(side=tk.LEFT, padx=2)
+
+            boost_txt = "+$1k" if row.kind == "money" else ("+30" if row.kind == "ammo" else "+100")
+            tk.Button(
+                card, text=boost_txt,
+                command=lambda cid=row.cheat_id: (self.ctrl.bump_cheat_value(cid), self._render_cheats()),
+                bg="#121417", fg="#d4d4d8", relief=tk.FLAT, padx=5,
             ).pack(side=tk.LEFT, padx=2)
 
             tk.Button(
@@ -1150,16 +1651,55 @@ class SimpleMafia2TrainerWindow:
                 relief=tk.FLAT, padx=8,
             ).pack(side=tk.LEFT, padx=6)
 
-            hk_var = tk.StringVar(value=row.hotkey)
-            hk_box = ttk.Combobox(card, textvariable=hk_var, values=list(ALLOWED_HOTKEYS), width=5, state="readonly")
-            hk_box.pack(side=tk.LEFT, padx=4)
-            hk_box.bind("<<ComboboxSelected>>", lambda _e, cid=row.cheat_id, v=hk_var: (self.ctrl.set_hotkey(cid, v.get()), self._render_cheats()))
+            hk_btn = tk.Button(
+                card,
+                text="Bind" if row.hotkey == "None" else row.hotkey,
+                bg="#0b0c0e",
+                fg="#e4e4e7",
+                relief=tk.FLAT,
+                width=6,
+            )
+            hk_btn.configure(command=lambda cid=row.cheat_id, b=hk_btn: self._start_hotkey_capture(cid, b))
+            hk_btn.pack(side=tk.LEFT, padx=4)
 
             tk.Button(
                 card, text="✕",
                 command=lambda cid=row.cheat_id: (self.ctrl.delete_cheat(cid), self._render_cheats()),
                 bg="#171a1f", fg="#a1a1aa", relief=tk.FLAT, padx=6,
             ).pack(side=tk.RIGHT)
+
+    def _start_hotkey_capture(self, cheat_id: str, btn: "tk.Button") -> None:
+        """WeMod-style click-to-bind hotkey listener (F1-F8, Num0-Num9, Backspace/Delete clears, Esc cancels)."""
+        btn.configure(text="Press…", fg="#fcd34d")
+
+        def _on_key(event: "tk.Event") -> str:  # type: ignore[type-arg]
+            ks = str(getattr(event, "keysym", ""))
+            self.root.unbind("<KeyPress>", bind_id)
+            if ks == "Escape":
+                self._render_cheats()
+                return "break"
+            if ks in ("BackSpace", "Delete"):
+                self.ctrl.set_hotkey(cheat_id, "None")
+                self._render_cheats()
+                return "break"
+            mapped: Optional[str] = None
+            if ks in ALLOWED_HOTKEYS[1:]:
+                mapped = ks
+            elif ks.startswith("KP_") and len(ks) == 4 and ks[3].isdigit():
+                mapped = f"Num{ks[3]}"
+            if mapped:
+                self.ctrl.set_hotkey(cheat_id, mapped)
+            self._render_cheats()
+            return "break"
+
+        bind_id = self.root.bind("<KeyPress>", _on_key)
+
+    def _update_live_labels_in_place(self) -> None:
+        for row in self.ctrl.cheats:
+            lbl = self._live_labels.get(row.cheat_id)
+            if lbl is not None:
+                live_val = self.ctrl.read_typed(row.address, row.data_type)
+                lbl.configure(text=format_display_value(live_val, row.data_type))
 
     def _open_advanced_dialog(self) -> None:
         self.ctrl.advanced_open = True
@@ -1197,7 +1737,21 @@ class SimpleMafia2TrainerWindow:
         ).pack(fill=tk.X)
 
     def _schedule_live_refresh(self) -> None:
-        self._render_cheats()
+        # Drain thread-safe status notifications from the 50ms freeze/hotkey worker on the main UI thread
+        while self._status_queue:
+            self._show_status(self._status_queue.popleft())
+
+        # Sync top-bar process status pill without rebuilding focused Entry/Combobox controls
+        expected_proc = f"● {self.ctrl.process_label}" if self.ctrl.attached else f"○ {self.ctrl.process_label}"
+        if self.proc_lbl.cget("text") != expected_proc:
+            self.proc_lbl.configure(text=expected_proc)
+
+        # Rebuild rows ONLY if structural state (row count / freeze state / hotkey) changed externally (e.g. F1/F12 hotkey)
+        if self._cheats_signature() != self._rendered_signature:
+            self._render_cheats()
+        else:
+            self._update_live_labels_in_place()
+
         self.root.after(250, self._schedule_live_refresh)
 
     def _on_close(self) -> None:
@@ -1319,6 +1873,68 @@ class TrainerWiringTestSuite(unittest.TestCase):
         self.assertTrue(self.ctrl.close_advanced_escape())
         self.assertFalse(self.ctrl.advanced_open)
 
+    def test_uninstalled_or_closed_game_stays_waiting(self) -> None:
+        real_ctrl = TrainerController(data_dir=self.tmpdir.name)
+        try:
+            # Unless Mafia II Definitive Edition.exe is genuinely running on this host, attached must be False!
+            if not any("mafia ii definitive edition.exe" in name.lower() for _, name in real_ctrl.backend.list_processes()):
+                self.assertFalse(real_ctrl.attached)
+                self.assertEqual(real_ctrl.process_label, "Waiting for Mafia II")
+        finally:
+            real_ctrl.clean_shutdown()
+
+    def test_rising_edge_hotkeys_launcher_exclusion_and_liveness_autodetach(self) -> None:
+        # 1. Launcher.exe must never be mistaken for Mafia II Definitive Edition.exe
+        ok, label = self.practice.attach("Launcher.exe")
+        self.assertFalse(ok)
+        self.assertEqual(label, "Waiting for Mafia II")
+        self.ctrl.refresh_process(TARGET_PROCESS_DEFAULT)
+        self.assertTrue(self.ctrl.attached)
+
+        # 2. Rising-edge global hotkey polling (holding F1 down across 3 ticks toggles only ONCE)
+        self.ctrl.select_preset("ammo")
+        self.ctrl.first_scan("7")
+        self.practice.simulate_fire_ammo()
+        self.ctrl.next_scan("6")
+        row = self.ctrl.add_candidate_to_cheats(0)
+        self.ctrl.set_hotkey(row.cheat_id, "F1")
+
+        self.practice.simulated_keys_down = {"F1"}
+        self.assertEqual(self.ctrl.poll_global_hotkeys_once(), ["F1"])
+        self.assertTrue(row.frozen)
+        # Key still held down on next 50ms tick -> must NOT toggle back off!
+        self.assertEqual(self.ctrl.poll_global_hotkeys_once(), [])
+        self.assertTrue(row.frozen)
+        # Key released then pressed again -> toggles off cleanly
+        self.practice.simulated_keys_down = set()
+        self.assertEqual(self.ctrl.poll_global_hotkeys_once(), [])
+        self.practice.simulated_keys_down = {"F1"}
+        self.assertEqual(self.ctrl.poll_global_hotkeys_once(), ["F1"])
+        self.assertFalse(row.frozen)
+        self.practice.simulated_keys_down = set()
+        self.ctrl.poll_global_hotkeys_once()
+
+        # 3. WeMod-style Numpad hotkey (Num1) + 1-click quick boost (+30 ammo)
+        self.assertTrue(self.ctrl.set_hotkey(row.cheat_id, "Num1"))
+        self.practice.simulated_keys_down = {"Num1"}
+        self.assertEqual(self.ctrl.poll_global_hotkeys_once(), ["Num1"])
+        self.assertTrue(row.frozen)
+        self.practice.simulated_keys_down = set()
+        self.ctrl.poll_global_hotkeys_once()
+
+        before_ammo = self.ctrl.read_typed(row.address, row.data_type) or 0.0
+        self.assertTrue(self.ctrl.bump_cheat_value(row.cheat_id))
+        after_ammo = self.ctrl.read_typed(row.address, row.data_type) or 0.0
+        self.assertEqual(after_ammo, before_ammo + 30.0)
+
+        # 4. Process exit liveness (STILL_ACTIVE / /proc check) auto-unfreezes cheats & detaches
+        self.assertTrue(row.frozen)
+        self.practice.detach()  # Simulate Mafia II process closing
+        self.assertFalse(self.ctrl.poll_lifecycle_once())
+        self.assertFalse(self.ctrl.attached)
+        self.assertFalse(row.frozen)
+        self.assertEqual(self.ctrl.process_label, "Waiting for Mafia II")
+
 
 def main(argv: List[str]) -> int:
     if "--self-test" in argv:
@@ -1326,7 +1942,8 @@ def main(argv: List[str]) -> int:
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if result.wasSuccessful() else 1
 
-    ctrl = TrainerController()
+    use_practice = "--practice" in argv
+    ctrl = TrainerController(backend=PracticeMemoryBackend() if use_practice else None)
     if not HAS_TK:
         print("Tkinter is not installed. Run `python3 mafia2_trainer.py --self-test` for headless verification.")
         return 0

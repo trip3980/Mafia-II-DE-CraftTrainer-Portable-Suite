@@ -126,11 +126,46 @@ export const ALLOWED_TRAINER_HOTKEYS = [
   'F6',
   'F7',
   'F8',
+  'Num0',
+  'Num1',
+  'Num2',
+  'Num3',
+  'Num4',
+  'Num5',
+  'Num6',
+  'Num7',
+  'Num8',
+  'Num9',
   'F12',
   'END',
 ] as const;
 
+export const BINDABLE_CHEAT_HOTKEYS = [
+  'F1',
+  'F2',
+  'F3',
+  'F4',
+  'F5',
+  'F6',
+  'F7',
+  'F8',
+  'Num0',
+  'Num1',
+  'Num2',
+  'Num3',
+  'Num4',
+  'Num5',
+  'Num6',
+  'Num7',
+  'Num8',
+  'Num9',
+] as const;
+
 export type TrainerHotkey = (typeof ALLOWED_TRAINER_HOTKEYS)[number];
+
+export function isBindableCheatHotkey(chord: string): chord is TrainerHotkey {
+  return (BINDABLE_CHEAT_HOTKEYS as readonly string[]).includes(chord);
+}
 
 /**
  * Verifies whether a key chord can be safely bound inside a browser preview without colliding
@@ -155,15 +190,31 @@ export function isWebSafeChord(chord: string): boolean {
   return true;
 }
 
-export function normalizeKeyboardEventChord(event: KeyboardEvent): string | null {
+export function normalizeKeyboardEventChord(event: {
+  readonly key: string;
+  readonly code?: string;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly altKey?: boolean;
+  readonly shiftKey?: boolean;
+}): string | null {
   const keyUpper = event.key.toUpperCase();
-  if (keyUpper === 'CONTROL' || keyUpper === 'SHIFT' || keyUpper === 'ALT' || keyUpper === 'META') {
+  if (
+    keyUpper === 'CONTROL' ||
+    keyUpper === 'SHIFT' ||
+    keyUpper === 'ALT' ||
+    keyUpper === 'META'
+  ) {
     return null;
   }
-  if (/^F([1-9]|1[0-2])$/.test(keyUpper) && !event.ctrlKey && !event.metaKey && !event.altKey) {
+  const noMods = !event.ctrlKey && !event.metaKey && !event.altKey;
+  if (event.code && /^Numpad[0-9]$/.test(event.code) && noMods) {
+    return `Num${event.code.slice(6)}`;
+  }
+  if (/^F([1-9]|1[0-2])$/.test(keyUpper) && noMods) {
     return keyUpper;
   }
-  if (keyUpper === 'END' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+  if (keyUpper === 'END' && noMods) {
     return 'END';
   }
   const parts: string[] = [];

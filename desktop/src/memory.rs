@@ -39,6 +39,7 @@ pub struct BackendAttachReport {
 
 pub trait MemoryBackend: Send {
     fn attach_process(&mut self, exe_filter: &str) -> Result<BackendAttachReport, String>;
+    fn is_alive(&self) -> bool;
     fn enumerate_rw_regions(&self) -> Result<Vec<MemoryRegion64>, String>;
     fn read_bytes(&self, address: u64, buf: &mut [u8]) -> Result<usize, String>;
     fn write_bytes(&self, address: u64, data: &[u8]) -> Result<usize, String>;
@@ -95,19 +96,23 @@ pub fn encode_dual_money(dollars: f64) -> Result<(i32, f32), String> {
 }
 
 /// 4-byte aligned contiguous `Vec<u64>` RAM scanner (`step_by(4)`).
+#[derive(Default)]
 pub struct AlignedRamScanner {
     pub candidates: Vec<(u64, [u8; 4])>,
+    pub module_hits: usize,
 }
 
 impl AlignedRamScanner {
     pub fn new() -> Self {
         Self {
             candidates: Vec::new(),
+            module_hits: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.candidates.clear();
+        self.module_hits = 0;
     }
 
     pub fn first_scan_range(
@@ -124,6 +129,7 @@ impl AlignedRamScanner {
         let low = min_val.min(max_val);
         let high = min_val.max(max_val);
 
+        let mut mod_hits: usize = 0;
         for region in regions {
             let mut offset: usize = 0;
             while offset + 4 <= region.byte_len {
@@ -148,6 +154,9 @@ impl AlignedRamScanner {
                                 }
                             };
                             if matched {
+                                if region.is_module_image {
+                                    mod_hits = mod_hits.saturating_add(1);
+                                }
                                 found.push((addr.saturating_add(idx as u64), raw));
                             }
                         }
@@ -158,6 +167,7 @@ impl AlignedRamScanner {
             }
         }
 
+        self.module_hits = mod_hits;
         self.candidates = found;
         Ok(self.candidates.len())
     }
@@ -228,7 +238,8 @@ impl MemoryBackend for PlatformMemoryBackend {
                     .unwrap_or(entry.szExeFile.len());
                 let name_slice = entry.szExeFile.get(..nul_pos).unwrap_or(&[]);
                 let exe_name = String::from_utf16_lossy(name_slice);
-                if exe_name.to_ascii_lowercase().contains(&needle) {
+                let lower = exe_name.to_ascii_lowercase();
+                if !lower.contains("launcher.exe") && lower.contains(&needle) {
                     matched_pid = Some(entry.th32ProcessID);
                     break;
                 }
@@ -246,7 +257,10 @@ impl MemoryBackend for PlatformMemoryBackend {
                 attached: false,
                 pid: 0,
                 platform_tier: String::from("windows-x64"),
-                diagnostic: format!("Process '{}' not currently running.", exe_filter),
+                diagnostic: format!(
+                    "Process '{}' (Steam AppID {}) not currently running.",
+                    exe_filter, STEAM_APP_ID
+                ),
             });
         };
 
@@ -257,7 +271,7 @@ impl MemoryBackend for PlatformMemoryBackend {
         let proc_handle = unsafe { OpenProcess(access, 0, pid) };
         if proc_handle.is_null() {
             return Err(String::from(
-                "OpenProcess denied — run Launch_Windows_Portable.bat as Administrator (UAC).",
+                "OpenProcess denied — run Launch_Trainer_Windows.bat as Administrator (UAC).",
             ));
         }
 
@@ -265,22 +279,36 @@ impl MemoryBackend for PlatformMemoryBackend {
         self.pid = pid;
         Ok(BackendAttachReport {
             attached: true,
-            pid,
+            pid: self.pid,
             platform_tier: String::from("windows-x64"),
-            diagnostic: format!("Attached x64 PID {}", pid),
+            diagnostic: format!("Attached x64 PID {}", self.pid),
         })
+    }
+
+    fn is_alive(&self) -> bool {
+        use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+        const WIN32_STILL_ACTIVE: u32 = 259;
+        if self.handle.is_null() || self.pid == 0 {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(self.handle, &mut exit_code) };
+        ok != 0 && exit_code == WIN32_STILL_ACTIVE
     }
 
     fn enumerate_rw_regions(&self) -> Result<Vec<MemoryRegion64>, String> {
         use windows_sys::Win32::System::Memory::{
-            VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, PAGE_GUARD,
-            PAGE_NOACCESS, PAGE_READWRITE,
+            VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE,
+            PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
+            PAGE_READWRITE, PAGE_WRITECOPY,
         };
 
         if self.handle.is_null() {
             return Err(String::from("Not attached to Mafia II DE process"));
         }
 
+        let writable_mask =
+            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
         let mut regions = Vec::new();
         let mut cursor: usize = 0;
         let max_user_addr: usize = 0x0000_7FFF_FFFE_FFFF;
@@ -300,9 +328,10 @@ impl MemoryBackend for PlatformMemoryBackend {
             }
             let is_committed = mbi.State == MEM_COMMIT;
             let is_guarded = (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0;
-            let is_rw = (mbi.Protect & PAGE_READWRITE) != 0;
+            let is_rw = (mbi.Protect & writable_mask) != 0;
+            let is_scannable_type = mbi.Type == MEM_PRIVATE || mbi.Type == MEM_IMAGE;
 
-            if is_committed && !is_guarded && is_rw {
+            if is_committed && !is_guarded && is_rw && is_scannable_type {
                 regions.push(MemoryRegion64 {
                     base_addr: mbi.BaseAddress as u64,
                     byte_len: mbi.RegionSize,
@@ -435,7 +464,10 @@ impl MemoryBackend for PlatformMemoryBackend {
                 continue;
             };
             let cmd_str = String::from_utf8_lossy(&cmd_bytes).to_ascii_lowercase();
-            if cmd_str.contains(&needle) || cmd_str.contains("mafia ii definitive edition") {
+            if !cmd_str.contains("launcher.exe")
+                && (cmd_str.contains(&needle)
+                    || cmd_str.contains("mafia ii definitive edition.exe"))
+            {
                 self.pid = parsed_pid;
                 return Ok(BackendAttachReport {
                     attached: true,
@@ -461,6 +493,13 @@ impl MemoryBackend for PlatformMemoryBackend {
                 Self::check_yama_ptrace_scope()
             ),
         })
+    }
+
+    fn is_alive(&self) -> bool {
+        if self.pid <= 0 {
+            return false;
+        }
+        unsafe { libc::kill(self.pid, 0) == 0 }
     }
 
     fn enumerate_rw_regions(&self) -> Result<Vec<MemoryRegion64>, String> {
@@ -574,16 +613,21 @@ impl PlatformMemoryBackend {
 
 #[cfg(target_os = "macos")]
 impl MemoryBackend for PlatformMemoryBackend {
-    fn attach_process(&mut self, _exe_filter: &str) -> Result<BackendAttachReport, String> {
-        self.attached_bottle = Some(String::from("CrossOver/Whisky Wine Container"));
+    fn attach_process(&mut self, exe_filter: &str) -> Result<BackendAttachReport, String> {
+        self.attached_bottle = Some(format!("CrossOver/Whisky ({})", exe_filter));
         Ok(BackendAttachReport {
             attached: false,
             pid: 0,
             platform_tier: String::from("macos-wine"),
-            diagnostic: String::from(
-                "macOS SIP blocks unsigned task_for_pid / mach_vm_write without com.apple.security.cs.debugger entitlement. Use Mode A (Stage pc/scripts/trainer.lua into your CrossOver/Whisky bottle) with zero SIP degradation.",
+            diagnostic: format!(
+                "macOS SIP blocks unsigned task_for_pid / mach_vm_write for AppID {} without debugger entitlement. Use Mode A (Stage pc/scripts/trainer.lua into your CrossOver/Whisky bottle).",
+                STEAM_APP_ID
             ),
         })
+    }
+
+    fn is_alive(&self) -> bool {
+        self.attached_bottle.as_deref().is_some_and(|b| b.is_empty())
     }
 
     fn enumerate_rw_regions(&self) -> Result<Vec<MemoryRegion64>, String> {

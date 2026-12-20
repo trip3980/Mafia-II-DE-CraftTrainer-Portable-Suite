@@ -3,7 +3,7 @@ name = "mafia2de-craft-trainer"
 version = "1.0.0"
 edition = "2021"
 description = "Zero-install portable Dual-Engine trainer suite for Mafia II: Definitive Edition (Steam App ID 1030830)"
-license = "Apache-2.0"
+license = "MIT"
 
 [lints.clippy]
 unwrap_used = "deny"

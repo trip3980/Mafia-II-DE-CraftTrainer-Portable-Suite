@@ -22,6 +22,7 @@ export interface GeneralUiSettings {
   readonly engineSwitch: EngineModeSwitch;
   readonly alwaysOnTopPin: boolean;
   readonly dx11BorderlessHintDismissed: boolean;
+  readonly audioFeedbackEnabled: boolean;
 }
 
 export interface LuaScriptHookSettings {
@@ -65,6 +66,7 @@ export const DEFAULT_CRAFT_SETTINGS: CraftSettings = {
     engineSwitch: 'lua',
     alwaysOnTopPin: false,
     dx11BorderlessHintDismissed: false,
+    audioFeedbackEnabled: true,
   },
   lua_scripthook: {
     gamePcPath: 'Mafia II Definitive Edition/pc',
@@ -104,11 +106,21 @@ function validateGeneralUi(raw: unknown): GeneralUiSettings | null {
   if (raw.engineSwitch !== 'lua' && raw.engineSwitch !== 'scanner') return null;
   if (typeof raw.alwaysOnTopPin !== 'boolean') return null;
   if (typeof raw.dx11BorderlessHintDismissed !== 'boolean') return null;
+  if (
+    raw.audioFeedbackEnabled !== undefined &&
+    typeof raw.audioFeedbackEnabled !== 'boolean'
+  ) {
+    return null;
+  }
   return {
     defaultTab: raw.defaultTab as ToolRailTab,
     engineSwitch: raw.engineSwitch,
     alwaysOnTopPin: raw.alwaysOnTopPin,
     dx11BorderlessHintDismissed: raw.dx11BorderlessHintDismissed,
+    audioFeedbackEnabled:
+      typeof raw.audioFeedbackEnabled === 'boolean'
+        ? raw.audioFeedbackEnabled
+        : true,
   };
 }
 

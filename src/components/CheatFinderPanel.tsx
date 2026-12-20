@@ -41,7 +41,7 @@ const PRESET_CONFIG: Readonly<
   money: {
     buttonLabel: '💰 Money',
     instruction:
-      'Enter your exact dollars & cents (like 142.50) and click First Scan.',
+      'Enter your exact dollars & cents (like 142.50) and click First Scan. (Tip: open the Map in-game to refresh HUD cash.)',
     placeholder: 'e.g. 142.50',
   },
   ammo: {

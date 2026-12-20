@@ -3,11 +3,16 @@ build/
 dist/
 coverage/
 desktop/target/
+staging/
+release_assets/
 __pycache__/
 *.pyc
 data/
 backups/
 .playwright-cli/
+.aistudio/
+*.zip
+*.exe
 .DS_Store
 *.log
 .env*

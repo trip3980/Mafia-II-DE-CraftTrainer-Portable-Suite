@@ -1,20 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { RotateCcw, RotateCw, SlidersHorizontal, X } from 'lucide-react';
 import type { CheatTableRow } from '../craft/craftHistoryStore';
-import type { TrainerHotkey } from '../craft/craftKeymap';
-import type { MemoryValueType } from '../lib/luaTrainerCompiler';
-
-const PLAYER_HOTKEYS: readonly TrainerHotkey[] = [
-  'None',
-  'F1',
-  'F2',
-  'F3',
-  'F4',
-  'F5',
-  'F6',
-  'F7',
-  'F8',
-];
+import {
+  isBindableCheatHotkey,
+  normalizeKeyboardEventChord,
+  type TrainerHotkey,
+} from '../craft/craftKeymap';
+import type { CheatSemanticKind, MemoryValueType } from '../lib/luaTrainerCompiler';
 
 function formatLiveDisplay(val: number | null, valueType: MemoryValueType): string {
   if (val === null || !Number.isFinite(val)) {
@@ -29,14 +21,24 @@ function formatLiveDisplay(val: number | null, valueType: MemoryValueType): stri
   return val.toFixed(1);
 }
 
+function quickBoostLabel(kind: CheatSemanticKind): string {
+  if (kind === 'money_cents') return '+$1k';
+  if (kind === 'ammo') return '+30';
+  return '+100';
+}
+
 interface ActiveCheatRowItemProps {
   readonly row: CheatTableRow;
   readonly isSelected: boolean;
+  readonly isListeningHotkey: boolean;
   readonly liveValue: number | null;
   readonly onSelect: () => void;
   readonly onRename: (nextName: string) => void;
   readonly onSetTargetValue: (nextVal: string, writeNow: boolean) => void;
+  readonly onQuickBoost: () => void;
   readonly onToggleFreeze: () => void;
+  readonly onStartListeningHotkey: () => void;
+  readonly onCancelListeningHotkey: () => void;
   readonly onChangeHotkey: (hotkey: TrainerHotkey) => void;
   readonly onDelete: () => void;
 }
@@ -44,11 +46,15 @@ interface ActiveCheatRowItemProps {
 function ActiveCheatRowItem({
   row,
   isSelected,
+  isListeningHotkey,
   liveValue,
   onSelect,
   onRename,
   onSetTargetValue,
+  onQuickBoost,
   onToggleFreeze,
+  onStartListeningHotkey,
+  onCancelListeningHotkey,
   onChangeHotkey,
   onDelete,
 }: ActiveCheatRowItemProps) {
@@ -63,10 +69,36 @@ function ActiveCheatRowItem({
     setDraftValue(row.targetValue);
   }, [row.targetValue]);
 
+  useEffect(() => {
+    if (!isListeningHotkey) return;
+    const onCaptureKey = (event: KeyboardEvent): void => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        onCancelListeningHotkey();
+        return;
+      }
+      if (event.key === 'Backspace' || event.key === 'Delete') {
+        onChangeHotkey('None');
+        onCancelListeningHotkey();
+        return;
+      }
+      const chord = normalizeKeyboardEventChord(event);
+      if (chord && isBindableCheatHotkey(chord)) {
+        onChangeHotkey(chord);
+        onCancelListeningHotkey();
+      }
+    };
+    window.addEventListener('keydown', onCaptureKey, true);
+    return () => window.removeEventListener('keydown', onCaptureKey, true);
+  }, [isListeningHotkey, onCancelListeningHotkey, onChangeHotkey]);
+
+  const boostLabel = quickBoostLabel(row.kind);
+
   return (
     <div
       onClick={onSelect}
-      className={`grid grid-cols-1 xl:grid-cols-[minmax(140px,1.2fr)_90px_156px_auto] items-center gap-3 rounded-[3px] border p-3 transition-colors ${
+      className={`grid grid-cols-1 xl:grid-cols-[minmax(130px,1.15fr)_88px_196px_auto] items-center gap-3 rounded-[3px] border p-3 transition-colors ${
         isSelected
           ? 'border-white/30 bg-[#171a1f]'
           : 'border-white/15 bg-[#171a1f]/75 hover:border-white/25'
@@ -115,7 +147,7 @@ function ActiveCheatRowItem({
         </span>
       </div>
 
-      {/* 3. Set Value Box + Set Button */}
+      {/* 3. Set Value Box + Set Button + WeMod Quick Boost (+$1k / +30 / +100) */}
       <div className="flex items-center gap-1.5">
         <label htmlFor={`cheat-val-${row.id}`} className="sr-only">
           Set Value for {row.label}
@@ -136,7 +168,7 @@ function ActiveCheatRowItem({
               onSetTargetValue(draftValue.trim() || row.targetValue, true);
             }
           }}
-          className="w-24 min-w-0 flex-1 xl:flex-none rounded-[3px] border border-white/15 bg-[#0b0c0e] px-2.5 py-1.5 font-mono text-xs text-zinc-100 tabular-nums focus:border-white/40 focus:outline-none"
+          className="w-22 min-w-0 flex-1 xl:flex-none rounded-[3px] border border-white/15 bg-[#0b0c0e] px-2 py-1.5 font-mono text-xs text-zinc-100 tabular-nums focus:border-white/40 focus:outline-none"
         />
         <button
           type="button"
@@ -145,13 +177,24 @@ function ActiveCheatRowItem({
             onSetTargetValue(draftValue.trim() || row.targetValue, true);
           }}
           aria-label={`Set value for ${row.label}`}
-          className="rounded-[3px] border border-white/15 bg-[#121417] px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/10 whitespace-nowrap shrink-0"
+          className="rounded-[3px] border border-white/15 bg-[#121417] px-2 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/10 whitespace-nowrap shrink-0"
         >
           Set
         </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onQuickBoost();
+          }}
+          aria-label={`Quick boost ${boostLabel} for ${row.label}`}
+          className="rounded-[3px] border border-white/15 bg-[#121417] px-2 py-1.5 font-mono text-[11px] font-medium text-zinc-300 hover:bg-white/10 hover:text-zinc-100 whitespace-nowrap shrink-0"
+        >
+          {boostLabel}
+        </button>
       </div>
 
-      {/* 4. Freeze ON/OFF Switch + 5. Hotkey (F1-F8) + 6. Remove (✕) */}
+      {/* 4. Freeze ON/OFF Switch + 5. WeMod Click-to-Bind Hotkey Pill + 6. Remove (✕) */}
       <div className="flex flex-wrap items-center justify-end gap-1.5">
         <button
           type="button"
@@ -170,22 +213,35 @@ function ActiveCheatRowItem({
           {row.frozen ? 'Freeze ON' : 'Freeze OFF'}
         </button>
 
-        <label htmlFor={`cheat-hk-${row.id}`} className="sr-only">
-          Hotkey for {row.label}
-        </label>
-        <select
-          id={`cheat-hk-${row.id}`}
-          value={PLAYER_HOTKEYS.includes(row.hotkey) ? row.hotkey : 'None'}
-          onClick={(e) => e.stopPropagation()}
-          onChange={(e) => onChangeHotkey(e.target.value as TrainerHotkey)}
-          className="rounded-[3px] border border-white/15 bg-[#0b0c0e] px-1.5 py-1.5 font-mono text-xs text-zinc-200 focus:border-white/40 focus:outline-none"
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (isListeningHotkey) {
+              onCancelListeningHotkey();
+            } else {
+              onStartListeningHotkey();
+            }
+          }}
+          onBlur={() => {
+            if (isListeningHotkey) {
+              onCancelListeningHotkey();
+            }
+          }}
+          aria-label={`Rebind hotkey for ${row.label} (currently ${row.hotkey})`}
+          title="Click then press F1–F8 or Numpad 0–9 (Backspace/Delete clears)"
+          className={`min-w-[54px] rounded-[3px] border px-2 py-1.5 font-mono text-xs transition-colors whitespace-nowrap ${
+            isListeningHotkey
+              ? 'border-amber-400/70 bg-amber-500/15 text-amber-200'
+              : 'border-white/15 bg-[#0b0c0e] text-zinc-200 hover:border-white/35'
+          }`}
         >
-          {PLAYER_HOTKEYS.map((hk) => (
-            <option key={hk} value={hk}>
-              {hk === 'None' ? 'Key' : hk}
-            </option>
-          ))}
-        </select>
+          {isListeningHotkey
+            ? 'Press…'
+            : row.hotkey === 'None'
+              ? 'Bind'
+              : row.hotkey}
+        </button>
 
         <button
           type="button"
@@ -217,6 +273,7 @@ export interface ActiveCheatsPanelProps {
     nextVal: string,
     writeNow: boolean
   ) => void;
+  readonly onQuickBoostCheat: (cheatId: string) => void;
   readonly onToggleFreeze: (cheatId: string) => void;
   readonly onChangeHotkey: (cheatId: string, hotkey: TrainerHotkey) => void;
   readonly onDeleteCheat: (cheatId: string) => void;
@@ -237,6 +294,7 @@ export function ActiveCheatsPanel({
   onSelectCheat,
   onRenameCheat,
   onSetCheatTarget,
+  onQuickBoostCheat,
   onToggleFreeze,
   onChangeHotkey,
   onDeleteCheat,
@@ -247,6 +305,7 @@ export function ActiveCheatsPanel({
   onOpenAdvanced,
 }: ActiveCheatsPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [listeningCheatId, setListeningCheatId] = useState<string | null>(null);
 
   return (
     <section
@@ -260,7 +319,7 @@ export function ActiveCheatsPanel({
               2. Active Cheats
             </h2>
             <p className="text-xs text-zinc-400">
-              Click any name to rename, press Enter to set a value, or assign F1–F8 to toggle in-game.
+              Click any key badge to rebind (F1–F8 or Numpad 0–9, Backspace clears), or press Enter to set a value.
             </p>
           </div>
 
@@ -299,13 +358,17 @@ export function ActiveCheatsPanel({
                 key={row.id}
                 row={row}
                 isSelected={row.id === selectedCheatId}
+                isListeningHotkey={row.id === listeningCheatId}
                 liveValue={liveReadouts[row.id] ?? null}
                 onSelect={() => onSelectCheat(row.id)}
                 onRename={(nextName) => onRenameCheat(row.id, nextName)}
                 onSetTargetValue={(nextVal, writeNow) =>
                   onSetCheatTarget(row.id, nextVal, writeNow)
                 }
+                onQuickBoost={() => onQuickBoostCheat(row.id)}
                 onToggleFreeze={() => onToggleFreeze(row.id)}
+                onStartListeningHotkey={() => setListeningCheatId(row.id)}
+                onCancelListeningHotkey={() => setListeningCheatId(null)}
                 onChangeHotkey={(hk) => onChangeHotkey(row.id, hk)}
                 onDelete={() => onDeleteCheat(row.id)}
               />

@@ -61,18 +61,19 @@ export function compileMafia2TrainerLua(spec: LuaTrainerSpec): CompiledLuaArtifa
     '  if player == nil then',
     '    return false',
     '  end',
-    `  player:SetDemigod(${spec.godMode ? 'true' : 'false'})`,
-    `  player:InventorySetUnlimitedAmmo(${spec.unlimitedAmmo ? 'true' : 'false'})`,
+    `  if player.SetDemigod then player:SetDemigod(${spec.godMode ? 'true' : 'false'}) end`,
+    `  if player.SetImmortal then player:SetImmortal(${spec.godMode ? 'true' : 'false'}) end`,
+    `  if player.InventorySetUnlimitedAmmo then player:InventorySetUnlimitedAmmo(${spec.unlimitedAmmo ? 'true' : 'false'}) end`,
   ];
 
   if (moneyCents > 0) {
     lines.push(`  -- Adds $${safeDollars.toFixed(2)} (${moneyCents} internal cents)`);
-    lines.push(`  player:InventoryAddMoney(${moneyCents})`);
+    lines.push(`  if player.InventoryAddMoney then player:InventoryAddMoney(${moneyCents}) end`);
   }
 
   for (const weapon of selectedWeapons) {
     lines.push(`  -- Equip ${weapon.displayName} (ID ${weapon.id})`);
-    lines.push(`  player:InventoryAddWeapon(${weapon.id}, ${weapon.defaultAmmo})`);
+    lines.push(`  if player.InventoryAddWeapon then player:InventoryAddWeapon(${weapon.id}, ${weapon.defaultAmmo}) end`);
   }
 
   lines.push(
@@ -85,8 +86,9 @@ export function compileMafia2TrainerLua(spec: LuaTrainerSpec): CompiledLuaArtifa
     '  if player == nil then',
     '    return false',
     '  end',
-    '  player:SetDemigod(false)',
-    '  player:InventorySetUnlimitedAmmo(false)',
+    '  if player.SetDemigod then player:SetDemigod(false) end',
+    '  if player.SetImmortal then player:SetImmortal(false) end',
+    '  if player.InventorySetUnlimitedAmmo then player:InventorySetUnlimitedAmmo(false) end',
     '  return true',
     'end',
     '',

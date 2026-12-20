@@ -27,7 +27,11 @@ import {
   parseCraftRuntimeFlags,
   validateAndLoadSettings,
 } from './craftSettings';
-import { isWebSafeChord } from './craftKeymap';
+import {
+  isBindableCheatHotkey,
+  isWebSafeChord,
+  normalizeKeyboardEventChord,
+} from './craftKeymap';
 import {
   MAX_HISTORY_ENTRIES,
   createDefaultProfileDocument,
@@ -191,10 +195,19 @@ test('Settings repair, keymap chord guard, and 40-entry Undo/Redo journal', () =
   const { settings, report } = validateAndLoadSettings(corruptRaw);
   assert.deepEqual(report.repairedSections, ['lua_scripthook']);
   assert.equal(settings.safety_guards.panicKey, 'END');
+  assert.equal(settings.general_ui.audioFeedbackEnabled, true);
 
   assert.equal(isWebSafeChord('F1'), true);
+  assert.equal(isWebSafeChord('Num1'), true);
   assert.equal(isWebSafeChord('F12'), true);
   assert.equal(isWebSafeChord('Ctrl+W'), false);
+  assert.equal(
+    normalizeKeyboardEventChord({ key: '1', code: 'Numpad1' }),
+    'Num1'
+  );
+  assert.equal(isBindableCheatHotkey('Num1'), true);
+  assert.equal(isBindableCheatHotkey('F4'), true);
+  assert.equal(isBindableCheatHotkey('F12'), false);
 
   const flags = parseCraftRuntimeFlags('?portable=1&chrome=notitlebar');
   assert.equal(flags.portable, true);

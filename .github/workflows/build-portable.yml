@@ -2,8 +2,13 @@ name: Build Zero-Install Portable Mafia II DE CraftTrainer Releases
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -11,7 +16,7 @@ permissions:
 
 jobs:
   verify-web-and-tests:
-    name: Strict TypeScript & Pure Unit Tests
+    name: Strict TypeScript, Python & Pure Unit Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
@@ -31,6 +36,11 @@ jobs:
 
       - name: Run Pure craft-libs & Anti-Unwrap Unit Tests
         run: npx --yes tsx --test src/craft/craftSuite.test.ts
+
+      - name: Verify Standalone Python 3 Trainer & Self-Tests
+        run: |
+          python3 -m py_compile mafia2_trainer.py
+          python3 mafia2_trainer.py --self-test
 
       - name: Build Portable Web Frontend Bundle
         run: npm run build

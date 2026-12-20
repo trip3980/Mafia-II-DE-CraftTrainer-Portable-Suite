@@ -25,6 +25,7 @@ import {
   type TrainerProfileDocument,
 } from './craft/craftHistoryStore';
 import {
+  BINDABLE_CHEAT_HOTKEYS,
   CRAFT_COMMAND_REGISTRY,
   isWebSafeChord,
   normalizeKeyboardEventChord,
@@ -49,6 +50,7 @@ import {
   type CheatSemanticKind,
   type MemoryValueType,
 } from './lib/luaTrainerCompiler';
+import { playTrainerAudioCue } from './lib/trainerAudioCue';
 import { buildPortableTrainerZipBytes } from './lib/trainerPackageZip';
 
 interface StatusToast {
@@ -88,10 +90,15 @@ export default function App() {
     new StudioIllusionMemorySimulator()
   );
 
+  const hostTier = detectHostAdapterTier(false);
+  const isDesktopHost = hostTier === 'native-rust';
+
   const [history, setHistory] = useState<CraftHistoryState>(() =>
     createInitialHistoryState()
   );
-  const [attached, setAttached] = useState(true);
+  // Desktop starts disconnected (`Waiting for Mafia II`) until real OS process check succeeds;
+  // Web browser starts in honest `Browser Demo (No Local Game)` simulator mode.
+  const [attached, setAttached] = useState(() => !isDesktopHost);
   const [activePreset, setActivePreset] = useState<FinderPresetId>('money');
   const [manualDataType, setManualDataType] =
     useState<ManualDataTypeOption>('auto');
@@ -111,9 +118,6 @@ export default function App() {
   const presentRef = useRef<TrainerProfileDocument>(presentDoc);
   presentRef.current = presentDoc;
 
-  const hostTier = detectHostAdapterTier(false);
-  const isDesktopHost = hostTier === 'native-rust';
-
   const showStatus = useCallback((message: string) => {
     const id = Date.now();
     setToast({ id, message });
@@ -130,6 +134,50 @@ export default function App() {
     setHistory((prev) => pushHistorySnapshot(prev, stamped));
     void saveAtomicProfileIdb(stamped);
   }, []);
+
+  const probeDesktopProcess = useCallback(
+    async (exeName: string, announceFailure: boolean): Promise<boolean> => {
+      if (!window.__CRAFT_PORTABLE_IPC__) {
+        return false;
+      }
+      try {
+        const raw = await window.__CRAFT_PORTABLE_IPC__.invoke('attach', {
+          executableName: exeName,
+        });
+        const isOk =
+          typeof raw === 'object' &&
+          raw !== null &&
+          'ok' in raw &&
+          Boolean((raw as { ok?: unknown }).ok);
+        setAttached(isOk);
+        if (isOk) {
+          showStatus(`Attached to ${exeName}`);
+        } else if (announceFailure) {
+          showStatus('Mafia II is not running yet — waiting for game');
+        }
+        return isOk;
+      } catch {
+        setAttached(false);
+        if (announceFailure) {
+          showStatus('Waiting for Mafia II to launch');
+        }
+        return false;
+      }
+    },
+    [showStatus]
+  );
+
+  // On real Desktop Host, probe OS process table on startup and poll every 3s while waiting
+  useEffect(() => {
+    if (!isDesktopHost) return;
+    void probeDesktopProcess(presentRef.current.executableName, false);
+    const poll = window.setInterval(() => {
+      if (!attached) {
+        void probeDesktopProcess(presentRef.current.executableName, false);
+      }
+    }, 3000);
+    return () => window.clearInterval(poll);
+  }, [isDesktopHost, attached, probeDesktopProcess]);
 
   // Silent double-buffered IndexedDB load (`trainer_profile.json` + `.bak`)
   useEffect(() => {
@@ -412,9 +460,7 @@ export default function App() {
 
       const usedHotkeys = new Set(presentDoc.cheats.map((c) => c.hotkey));
       const freeHotkey =
-        (['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8'] as const).find(
-          (k) => !usedHotkeys.has(k)
-        ) ?? 'None';
+        BINDABLE_CHEAT_HOTKEYS.find((k) => !usedHotkeys.has(k)) ?? 'None';
 
       const defaultName =
         kind === 'money_cents'
@@ -505,6 +551,41 @@ export default function App() {
     [presentDoc, commitDoc, showStatus]
   );
 
+  const handleQuickBoostCheat = useCallback(
+    (cheatId: string) => {
+      const target = presentDoc.cheats.find((c) => c.id === cheatId);
+      if (!target) return;
+
+      const live = simulatorRef.current.readAddress(
+        target.addressHex,
+        target.valueType
+      );
+      const verdict = evaluateFreezeSafetyBounds(target.kind, live);
+      if (!verdict.safe || live === null) {
+        showStatus('Re-scan this cheat on the left first');
+        return;
+      }
+
+      let nextFormatted = target.targetValue;
+      if (target.valueType === 'DualMoneyCents') {
+        const curDollars = live / 100;
+        nextFormatted = Math.min(20_000_000, curDollars + 1000).toFixed(2);
+      } else if (target.valueType === 'Int32') {
+        const step = target.kind === 'ammo' ? 30 : 100;
+        nextFormatted = String(Math.min(99_999, Math.trunc(live) + step));
+      } else {
+        nextFormatted = Math.min(99_999, live + 100).toFixed(1);
+      }
+
+      handleSetCheatTarget(cheatId, nextFormatted, true);
+      playTrainerAudioCue(
+        'activate',
+        presentDoc.settings.general_ui.audioFeedbackEnabled
+      );
+    },
+    [presentDoc, handleSetCheatTarget, showStatus]
+  );
+
   const handleToggleFreeze = useCallback(
     (cheatId: string) => {
       const target = presentDoc.cheats.find((c) => c.id === cheatId);
@@ -535,6 +616,10 @@ export default function App() {
       );
       commitDoc({ ...presentDoc, cheats: nextCheats });
       setTickCounter((n) => n + 1);
+      playTrainerAudioCue(
+        nextFrozen ? 'activate' : 'deactivate',
+        presentDoc.settings.general_ui.audioFeedbackEnabled
+      );
       showStatus(`${target.label}: ${nextFrozen ? 'Freeze ON' : 'Freeze OFF'}`);
     },
     [presentDoc, commitDoc, showStatus]
@@ -549,6 +634,10 @@ export default function App() {
       }));
       commitDoc({ ...presentDoc, cheats: nextCheats });
     }
+    playTrainerAudioCue(
+      'deactivate',
+      presentDoc.settings.general_ui.audioFeedbackEnabled
+    );
     showStatus('Unfroze all active cheats (F12)');
   }, [presentDoc, commitDoc, showStatus]);
 
@@ -613,8 +702,11 @@ export default function App() {
     async (cmd: CraftCommandId): Promise<boolean> => {
       switch (cmd) {
         case 'trainer.attach':
+          if (isDesktopHost) {
+            return probeDesktopProcess(presentRef.current.executableName, true);
+          }
           setAttached(true);
-          showStatus('Attached to Mafia II');
+          showStatus('Browser Demo Simulator enabled');
           return true;
         case 'trainer.panicUnfreezeAll':
           handleUnfreezeAll();
@@ -654,6 +746,8 @@ export default function App() {
       }
     },
     [
+      isDesktopHost,
+      probeDesktopProcess,
       handleUnfreezeAll,
       handleBackupSaves,
       handleToggleFreeze,
@@ -775,14 +869,36 @@ export default function App() {
           processName={presentDoc.executableName}
           isDesktopHost={isDesktopHost}
           pinOnTop={presentDoc.settings.general_ui.alwaysOnTopPin}
+          soundEnabled={presentDoc.settings.general_ui.audioFeedbackEnabled}
           frozenCount={frozenCount}
           onSelectProcess={(exe, nextAttached) => {
-            setAttached(nextAttached);
             commitDoc({ ...presentDoc, executableName: exe });
+            if (isDesktopHost) {
+              if (nextAttached) {
+                void probeDesktopProcess(exe, true);
+              } else {
+                setAttached(false);
+                showStatus('Waiting for Mafia II to launch');
+              }
+              return;
+            }
+            setAttached(nextAttached);
             showStatus(
               nextAttached
-                ? `Attached to ${exe}`
-                : 'Waiting for Mafia II to launch'
+                ? 'Browser Demo Simulator active (no local game required)'
+                : 'Previewing disconnected "Waiting for Mafia II" state'
+            );
+          }}
+          onLaunchSteamGame={() => {
+            if (window.__CRAFT_PORTABLE_IPC__) {
+              void window.__CRAFT_PORTABLE_IPC__.invoke('launch_steam');
+              showStatus(
+                'Launching Mafia II via Steam — wait for Main Menu before freezing cheats'
+              );
+              return;
+            }
+            showStatus(
+              'Download the desktop trainer (.zip) to launch Mafia II via Steam locally'
             );
           }}
           onBackupSaves={() => void handleBackupSaves()}
@@ -805,6 +921,26 @@ export default function App() {
               });
             }
             showStatus(nextPin ? 'Pinned window on top' : 'Unpinned window');
+          }}
+          onToggleSound={() => {
+            const nextSound =
+              !presentDoc.settings.general_ui.audioFeedbackEnabled;
+            commitDoc({
+              ...presentDoc,
+              settings: {
+                ...presentDoc.settings,
+                general_ui: {
+                  ...presentDoc.settings.general_ui,
+                  audioFeedbackEnabled: nextSound,
+                },
+              },
+            });
+            if (nextSound) {
+              playTrainerAudioCue('activate', true);
+            }
+            showStatus(
+              nextSound ? 'Cheat audio cues enabled' : 'Cheat audio cues muted'
+            );
           }}
           onDownloadTrainerZip={handleDownloadTrainerZip}
         />
@@ -863,6 +999,7 @@ export default function App() {
             showStatus(`Renamed to ${nextName}`);
           }}
           onSetCheatTarget={handleSetCheatTarget}
+          onQuickBoostCheat={handleQuickBoostCheat}
           onToggleFreeze={handleToggleFreeze}
           onChangeHotkey={(cheatId, hotkey: TrainerHotkey) => {
             const nextCheats = presentDoc.cheats.map((c) => {

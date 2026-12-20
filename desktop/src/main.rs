@@ -13,23 +13,37 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use memory::{MemoryBackend, PlatformMemoryBackend, TARGET_EXE_DEFAULT};
+use memory::{
+    encode_dual_money, evaluate_freeze_safety_bounds, AlignedRamScanner, CheatKind, MemoryBackend,
+    PlatformMemoryBackend, ValueKind, TARGET_EXE_DEFAULT,
+};
 use serde::{Deserialize, Serialize};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::WindowBuilder;
 use wry::WebViewBuilder;
 
 const MAX_NAME_BYTES: usize = 200;
 
-#[derive(Default)]
 struct PortableHostState {
     backend: Option<PlatformMemoryBackend>,
+    scanner: AlignedRamScanner,
     staged_lua_file: Option<PathBuf>,
+}
+
+impl Default for PortableHostState {
+    fn default() -> Self {
+        Self {
+            backend: None,
+            scanner: AlignedRamScanner::new(),
+            staged_lua_file: None,
+        }
+    }
 }
 
 impl PortableHostState {
     fn craft_quit_teardown(&mut self) {
+        self.scanner.reset();
         if let Some(ref mut backend) = self.backend {
             backend.detach_clean();
         }
@@ -210,6 +224,8 @@ fn build_deterministic_pkzip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
 
 #[derive(Deserialize)]
 struct IpcEnvelope {
+    #[serde(default)]
+    req_id: u64,
     method: String,
     #[serde(default)]
     payload: serde_json::Value,
@@ -221,10 +237,16 @@ struct IpcAck {
     detail: String,
 }
 
+enum HostLoopEvent {
+    IpcReply { req_id: u64, ack_json: String },
+    SetAlwaysOnTop(bool),
+}
+
 fn handle_ipc_command(
     state: &Arc<Mutex<PortableHostState>>,
     root: &Path,
     envelope: &IpcEnvelope,
+    proxy: &tao::event_loop::EventLoopProxy<HostLoopEvent>,
 ) -> IpcAck {
     let Ok(mut guard) = state.lock() else {
         return IpcAck {
@@ -235,18 +257,188 @@ fn handle_ipc_command(
 
     match envelope.method.as_str() {
         "attach" => {
+            let target_exe = envelope
+                .payload
+                .get("executableName")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(TARGET_EXE_DEFAULT);
             let mut backend = PlatformMemoryBackend::new();
-            match backend.attach_process(TARGET_EXE_DEFAULT) {
+            match backend.attach_process(target_exe) {
                 Ok(report) => {
-                    guard.backend = Some(backend);
+                    let is_attached = report.attached;
+                    let diag = format!(
+                        "[{} pid={}] {}",
+                        report.platform_tier, report.pid, report.diagnostic
+                    );
+                    if is_attached {
+                        guard.backend = Some(backend);
+                    } else {
+                        guard.backend = None;
+                    }
                     IpcAck {
-                        ok: report.attached,
-                        detail: report.diagnostic,
+                        ok: is_attached,
+                        detail: diag,
                     }
                 }
-                Err(err) => IpcAck {
+                Err(err) => {
+                    guard.backend = None;
+                    IpcAck {
+                        ok: false,
+                        detail: err,
+                    }
+                }
+            }
+        }
+        "check_alive" => {
+            let alive = guard.backend.as_ref().is_some_and(MemoryBackend::is_alive);
+            if !alive {
+                if let Some(ref mut backend) = guard.backend {
+                    backend.detach_clean();
+                }
+                guard.backend = None;
+                guard.scanner.reset();
+            }
+            IpcAck {
+                ok: alive,
+                detail: if alive {
+                    String::from("Attached process STILL_ACTIVE")
+                } else {
+                    String::from("Waiting for Mafia II Definitive Edition.exe")
+                },
+            }
+        }
+        "scan_reset" => {
+            guard.scanner.reset();
+            IpcAck {
+                ok: true,
+                detail: String::from("Cleared aligned RAM scan candidates"),
+            }
+        }
+        "scan_range" => {
+            let kind_raw = envelope
+                .payload
+                .get("valueKind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("int32");
+            let kind = match kind_raw {
+                "float32" => ValueKind::Float32,
+                "money_cents" => ValueKind::DualMoneyCents,
+                _ => ValueKind::Int32,
+            };
+            let min_val = envelope
+                .payload
+                .get("min")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let max_val = envelope
+                .payload
+                .get("max")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(min_val);
+            let PortableHostState {
+                ref backend,
+                ref mut scanner,
+                ..
+            } = *guard;
+            let Some(ref active_backend) = backend else {
+                return IpcAck {
                     ok: false,
-                    detail: err,
+                    detail: String::from("Not attached to Mafia II Definitive Edition.exe"),
+                };
+            };
+            match scanner.first_scan_range(active_backend, kind, min_val, max_val) {
+                Ok(total) => IpcAck {
+                    ok: true,
+                    detail: format!(
+                        "Found {} aligned matches ({} inside module image)",
+                        total, scanner.module_hits
+                    ),
+                },
+                Err(e) => IpcAck {
+                    ok: false,
+                    detail: e,
+                },
+            }
+        }
+        "write_checked" => {
+            let addr = envelope
+                .payload
+                .get("address")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let kind_str = envelope
+                .payload
+                .get("cheatKind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("generic");
+            let cheat_kind = match kind_str {
+                "health" => CheatKind::HealthFloat,
+                "money" => CheatKind::MoneyCents,
+                "ammo" => CheatKind::AmmoInt32,
+                _ => CheatKind::Generic,
+            };
+            let value_num = envelope
+                .payload
+                .get("value")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let Some(ref active_backend) = guard.backend else {
+                return IpcAck {
+                    ok: false,
+                    detail: String::from("Not attached to Mafia II Definitive Edition.exe"),
+                };
+            };
+            let mut probe = [0_u8; 4];
+            if let Err(e) = active_backend.read_bytes(addr, &mut probe) {
+                return IpcAck {
+                    ok: false,
+                    detail: e,
+                };
+            }
+            if let Err(guard_err) = evaluate_freeze_safety_bounds(cheat_kind, probe) {
+                return IpcAck {
+                    ok: false,
+                    detail: guard_err,
+                };
+            }
+            let encoded: Result<[u8; 4], String> = match cheat_kind {
+                CheatKind::MoneyCents => encode_dual_money(value_num).map(|(c, _f)| c.to_le_bytes()),
+                CheatKind::HealthFloat => {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let f = value_num as f32;
+                    Ok(f.to_le_bytes())
+                }
+                CheatKind::AmmoInt32 | CheatKind::Generic => {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let i = value_num.round() as i32;
+                    Ok(i.to_le_bytes())
+                }
+            };
+            match encoded.and_then(|bytes| active_backend.write_bytes(addr, &bytes)) {
+                Ok(_) => IpcAck {
+                    ok: true,
+                    detail: format!("Updated 0x{addr:X}"),
+                },
+                Err(e) => IpcAck {
+                    ok: false,
+                    detail: e,
+                },
+            }
+        }
+        "set_always_on_top" => {
+            let pinned = envelope
+                .payload
+                .get("pinned")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let _ = proxy.send_event(HostLoopEvent::SetAlwaysOnTop(pinned));
+            IpcAck {
+                ok: true,
+                detail: if pinned {
+                    String::from("Pinned window on top")
+                } else {
+                    String::from("Unpinned window")
                 },
             }
         }
@@ -330,6 +522,28 @@ fn handle_ipc_command(
                 },
             }
         }
+        "launch_steam" => {
+            let steam_uri = "steam://rungameid/1030830";
+            let launch_res = if cfg!(target_os = "windows") {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", "", steam_uri])
+                    .spawn()
+            } else if cfg!(target_os = "macos") {
+                std::process::Command::new("open").arg(steam_uri).spawn()
+            } else {
+                std::process::Command::new("xdg-open").arg(steam_uri).spawn()
+            };
+            match launch_res {
+                Ok(_) => IpcAck {
+                    ok: true,
+                    detail: String::from("Requested Steam launch for Mafia II: Definitive Edition (1030830)"),
+                },
+                Err(e) => IpcAck {
+                    ok: false,
+                    detail: format!("Could not launch Steam URI: {e}"),
+                },
+            }
+        }
         "craft_quit_teardown" => {
             guard.craft_quit_teardown();
             IpcAck {
@@ -350,7 +564,8 @@ fn run_portable_app() -> Result<(), String> {
     let _ = fs::create_dir_all(root.join("backups"));
 
     let state = Arc::new(Mutex::new(PortableHostState::default()));
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<HostLoopEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
         .with_title("Mafia II: Definitive Edition — CraftTrainer Portable (x64)")
         .with_inner_size(tao::dpi::LogicalSize::new(1360.0, 860.0))
@@ -366,13 +581,31 @@ fn run_portable_app() -> Result<(), String> {
     };
 
     let init_script = format!(
-        r#"window.__CRAFT_PORTABLE_IPC__ = {{
-            platform: "{platform_tag}",
-            invoke: function(method, payload) {{
-                window.ipc.postMessage(JSON.stringify({{ method: method, payload: payload || {{}} }}));
-                return Promise.resolve({{ ok: true }});
-            }}
-        }};"#
+        r#"(function() {{
+            var seq = 1;
+            var pending = Object.create(null);
+            window.__CRAFT_IPC_RESOLVE__ = function(reqId, ack) {{
+                var fn = pending[reqId];
+                if (fn) {{
+                    delete pending[reqId];
+                    fn(ack);
+                }}
+            }};
+            window.__CRAFT_PORTABLE_IPC__ = {{
+                platform: "{platform_tag}",
+                invoke: function(method, payload) {{
+                    return new Promise(function(resolve) {{
+                        var id = seq++;
+                        pending[id] = resolve;
+                        window.ipc.postMessage(JSON.stringify({{
+                            req_id: id,
+                            method: method,
+                            payload: payload || {{}}
+                        }}));
+                    }});
+                }}
+            }};
+        }})();"#
     );
 
     let index_html_path = root.join("ui").join("index.html");
@@ -387,12 +620,18 @@ fn run_portable_app() -> Result<(), String> {
     let ipc_state = Arc::clone(&state);
     let ipc_root = root.clone();
 
-    let _webview = WebViewBuilder::new()
+    let webview = WebViewBuilder::new()
         .with_initialization_script(&init_script)
         .with_html(fallback_html)
         .with_ipc_handler(move |req| {
             if let Ok(env) = serde_json::from_str::<IpcEnvelope>(req.body()) {
-                let _ack = handle_ipc_command(&ipc_state, &ipc_root, &env);
+                let ack = handle_ipc_command(&ipc_state, &ipc_root, &env, &proxy);
+                let ack_json = serde_json::to_string(&ack)
+                    .unwrap_or_else(|_| String::from("{\"ok\":false,\"detail\":\"IPC serialize error\"}"));
+                let _ = proxy.send_event(HostLoopEvent::IpcReply {
+                    req_id: env.req_id,
+                    ack_json,
+                });
             }
         })
         .build(&window)
@@ -401,15 +640,26 @@ fn run_portable_app() -> Result<(), String> {
     let quit_state = Arc::clone(&state);
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        if let Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } = event
-        {
-            if let Ok(mut guard) = quit_state.lock() {
-                guard.craft_quit_teardown();
+        match event {
+            Event::UserEvent(HostLoopEvent::IpcReply { req_id, ack_json }) => {
+                let js = format!(
+                    "if(window.__CRAFT_IPC_RESOLVE__)window.__CRAFT_IPC_RESOLVE__({req_id},{ack_json});"
+                );
+                let _ = webview.evaluate_script(&js);
             }
-            *control_flow = ControlFlow::Exit;
+            Event::UserEvent(HostLoopEvent::SetAlwaysOnTop(pinned)) => {
+                window.set_always_on_top(pinned);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if let Ok(mut guard) = quit_state.lock() {
+                    guard.craft_quit_teardown();
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            _ => {}
         }
     });
 }

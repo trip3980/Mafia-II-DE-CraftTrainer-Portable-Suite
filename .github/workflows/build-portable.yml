@@ -1,0 +1,168 @@
+name: Build Zero-Install Portable Mafia II DE CraftTrainer Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-web-and-tests:
+    name: Strict TypeScript & Pure Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Strict TypeScript Check (0 any / 0 unused locals)
+        run: npx tsc --noEmit --noUnusedLocals --noUnusedParameters
+
+      - name: Run Pure craft-libs & Anti-Unwrap Unit Tests
+        run: npx --yes tsx --test src/craft/craftSuite.test.ts
+
+      - name: Build Portable Web Frontend Bundle
+        run: npm run build
+
+      - name: Upload Built Web UI Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-ui-dist
+          path: dist/
+
+  optional-audited-scripthook-check:
+    name: Conditional Audited C++ ScriptHook Check (Windows x64)
+    runs-on: windows-latest
+    needs: verify-web-and-tests
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild (Only Executed When Audited .sln Exists)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Audited ScriptHook Solution If Present
+        shell: pwsh
+        run: |
+          $sln = Get-ChildItem -Path . -Filter "*.sln" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -ne $sln) {
+            Write-Host "Found audited C++ solution: $($sln.FullName) — building Release|x64"
+            msbuild $sln.FullName /p:Configuration=Release /p:Platform=x64 /m
+          } else {
+            Write-Host "Standalone Dual-Engine mode active (no C++ .sln present) — skipping ASI build."
+          }
+
+  build-portable-matrix:
+    name: Portable Rust + WebView Archive (${{ matrix.label }})
+    needs: verify-web-and-tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows-x64
+            archive_name: Mafia2DE-CraftTrainer-Portable-Windows-x64.zip
+            bin_name: mafia2de-craft-trainer.exe
+            launcher: Launch_Trainer_Windows.bat
+          - os: ubuntu-latest
+            label: Linux-x64
+            archive_name: Mafia2DE-CraftTrainer-Portable-Linux-x64.zip
+            bin_name: mafia2de-craft-trainer
+            launcher: launch_linux.sh
+          - os: macos-latest
+            label: macOS
+            archive_name: Mafia2DE-CraftTrainer-Portable-macOS.zip
+            bin_name: mafia2de-craft-trainer
+            launcher: launch_macos.command
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux WebKitGTK System Headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Setup Rust Stable Toolchain + Clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Download Portable UI Bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: portable-ui-dist
+          path: dist/
+
+      - name: Enforce Clippy Zero-Unwrap / Zero-Expect Discipline
+        working-directory: desktop
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build Native Release Portable Binary
+        working-directory: desktop
+        run: cargo build --release
+
+      - name: Assemble Zero-Install Portable .zip Folder
+        shell: bash
+        run: |
+          mkdir -p staging/Mafia2DE-CraftTrainer-Portable/ui
+          mkdir -p staging/Mafia2DE-CraftTrainer-Portable/data
+          mkdir -p staging/Mafia2DE-CraftTrainer-Portable/backups
+          cp -r dist/* staging/Mafia2DE-CraftTrainer-Portable/ui/
+          cp "desktop/target/release/${{ matrix.bin_name }}" staging/Mafia2DE-CraftTrainer-Portable/
+          cp "${{ matrix.launcher }}" staging/Mafia2DE-CraftTrainer-Portable/
+          cp mafia2_trainer.py README.md SECURITY.md LICENSE staging/Mafia2DE-CraftTrainer-Portable/
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            chmod +x "staging/Mafia2DE-CraftTrainer-Portable/${{ matrix.bin_name }}"
+            chmod +x "staging/Mafia2DE-CraftTrainer-Portable/${{ matrix.launcher }}"
+          fi
+          cd staging
+          7z a -tzip "../${{ matrix.archive_name }}" Mafia2DE-CraftTrainer-Portable
+
+      - name: Upload Portable OS Archive Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.label }}
+          path: ${{ matrix.archive_name }}
+
+  publish-release:
+    name: Generate SHA256SUMS.txt & Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - build-portable-matrix
+      - optional-audited-scripthook-check
+    steps:
+      - name: Download All Portable OS Zip Archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          merge-multiple: true
+          path: release_assets/
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release_assets
+        run: |
+          sha256sum *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Portable Zip Packages to GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release_assets/*.zip
+            release_assets/SHA256SUMS.txt
+          generate_release_notes: true

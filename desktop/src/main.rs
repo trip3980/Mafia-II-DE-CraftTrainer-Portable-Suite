@@ -133,9 +133,9 @@ fn atomic_save_profile_json(root: &Path, json_payload: &str) -> Result<PathBuf, 
     }
 
     if primary.exists() {
-        let _ = fs::copy(&primary, &backup);
+        let _ = fs::copy(&primary, backup);
     }
-    fs::rename(&tmp, &primary).map_err(|e| e.to_string())?;
+    fs::rename(tmp, &primary).map_err(|e| e.to_string())?;
     Ok(primary)
 }
 
@@ -610,7 +610,7 @@ fn run_portable_app() -> Result<(), String> {
 
     let index_html_path = root.join("ui").join("index.html");
     let fallback_html = if index_html_path.exists() {
-        fs::read_to_string(&index_html_path).unwrap_or_else(|_| {
+        fs::read_to_string(index_html_path).unwrap_or_else(|_| {
             String::from("<html><body style='background:#0b0c0e;color:#f4f4f5'>UI bundle missing</body></html>")
         })
     } else {

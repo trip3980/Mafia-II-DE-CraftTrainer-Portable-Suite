@@ -186,6 +186,13 @@ pub struct PlatformMemoryBackend {
 unsafe impl Send for PlatformMemoryBackend {}
 
 #[cfg(target_os = "windows")]
+impl Default for PlatformMemoryBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl PlatformMemoryBackend {
     pub fn new() -> Self {
         Self {
@@ -411,6 +418,13 @@ pub struct PlatformMemoryBackend {
 }
 
 #[cfg(target_os = "linux")]
+impl Default for PlatformMemoryBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl PlatformMemoryBackend {
     pub fn new() -> Self {
         Self { pid: 0 }
@@ -460,7 +474,7 @@ impl MemoryBackend for PlatformMemoryBackend {
                 continue;
             };
             let cmdline_path = format!("/proc/{}/cmdline", parsed_pid);
-            let Ok(cmd_bytes) = std::fs::read(&cmdline_path) else {
+            let Ok(cmd_bytes) = std::fs::read(cmdline_path) else {
                 continue;
             };
             let cmd_str = String::from_utf8_lossy(&cmd_bytes).to_ascii_lowercase();
@@ -600,6 +614,13 @@ impl MemoryBackend for PlatformMemoryBackend {
 #[cfg(target_os = "macos")]
 pub struct PlatformMemoryBackend {
     attached_bottle: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for PlatformMemoryBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(target_os = "macos")]
